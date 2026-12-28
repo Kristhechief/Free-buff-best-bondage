@@ -1,1 +1,101 @@
-# Free-buff-best-bondage
+# BestBondageVideos addon for Nuvio (Stremio protocol)
+
+A free addon for [bestbondagevideos.com](https://bestbondagevideos.com) that
+runs on Cloudflare Workers (free plan). Catalog data lives in this GitHub
+repository under `data/` and is refreshed every 15 minutes by GitHub Actions.
+
+- Discover: one catalog named **BestBondageVideos**. The genre dropdown lists
+  every site tag (`Bondage`, `Rope`, `Hogtie`, ...). "All Genres" shows the
+  newest videos.
+- Search: `BestBondageVideos Search` reads the stored title index in GitHub.
+  It never searches the live site.
+- Streams: resolved live, only for the title the user clicks.
+
+## How it works
+
+### Data (`scraper/scrape.py`)
+
+The site is WordPress and its public REST API returns the whole library:
+
+- `GET /wp-json/wp/v2/posts?per_page=100&page=N&_embed=wp:featuredmedia`
+  gives every video: title, link, date, tags, thumbnail. All pages are read
+  (no page limit, no item limit).
+- `GET /wp-json/wp/v2/tags?per_page=100&page=N` gives every tag.
+
+Catalogs:
+
+- `bv-home`: every video, newest first.
+- `bv-tag-<slug>`: every tag that has videos (all of them, no limit), sorted by
+  name.
+
+No duplicates: a video is listed at most once in each catalog. A video with
+more than one tag appears once in each of its tag catalogs and once in Home.
+
+Files written (committed by the workflow):
+
+```
+data/catalogs.json              [{id, name, url, count}, ...]
+data/catalog/<id>.json          {id, name, url, items: [{i, t, o, d}]}
+data/meta/bv/<bucket>.json      {items: {"bv-video-<n>": {p, c, t, o, d}}}
+data/search/bv/<key>.json       {items: [[video number, title, poster], ...]}
+data/streams/bv/<bucket>.json   {items: {"bv-video-<n>": {t, x, v}}}  (stream cache)
+```
+
+- Meta shards are keyed by the last two digits of the video number.
+- Search shards are keyed by the first two letters of every title word.
+- Stream cache shards are written by the Worker (`x` = expiry, `v` = quality
+  list). They are kept for 12 hours.
+
+### Worker (`worker/src/index.js`)
+
+- `/manifest.json` lists the `BestBondageVideos` catalog with the tag names as
+  genre options, plus `BestBondageVideos Search`.
+- `/catalog/movie/<id>.json` serves a catalog (with `skip`, and `genre=<tag>`
+  to serve a tag catalog).
+- `/meta/movie/<id>.json` returns title, poster, tags and the site link.
+- `/stream/movie/<id>.json` resolves the stream for one video and saves the
+  quality list to `data/streams/bv/`.
+- `/play/<id>/<height>p.mp4` (or `auto.mp4`) streams the video bytes.
+
+### Streams: voe.sx
+
+Each video page embeds `https://voe.sx/e/<code>`. voe answers with a tiny JS
+redirect page to a rotating domain. The final page holds an encoded JSON
+payload in `<script type="application/json">["..."]</script>`; the Worker
+decodes it (no JS execution):
+
+1. ROT13
+2. remove the delimiters `@$ ^^ ~@ %? *~ !! #&`
+3. base64 decode
+4. shift each character code by -3
+5. reverse the string
+6. base64 decode to JSON
+
+The JSON has `direct_access_url` (MP4), `source` (HLS master, used only to
+read the height) and `fallback` (extra MP4 files when present). The file
+address is tied to the IP address that loaded the page, so the Worker resolves
+the page itself and proxies the video through `/play/...`. A cached resolve is
+dropped and repeated in the same request if the CDN refuses it.
+
+## Secrets (repository settings)
+
+| Secret | Used by | What it is |
+| --- | --- | --- |
+| `CLOUDFLARE_API_TOKEN` | deploy workflow | Cloudflare API token (Workers Scripts: Edit) |
+| `CLOUDFLARE_ACCOUNT_ID` | deploy workflow | Cloudflare account ID |
+| `GH_DISPATCH_TOKEN` | deploy workflow -> Worker secret | Fine-grained GitHub token for this repo: Actions write, Contents read and write |
+
+`GH_DISPATCH_TOKEN` lets the Worker cron start the scrape workflow and lets the
+Worker write the stream cache to `data/streams/bv/`. Without it the addon
+still works; the stream cache is just not saved.
+
+## Local checks
+
+```bash
+python3 scraper/scrape.py --limit-pages 3   # quick test into data/
+node --input-type=module --check < worker/src/index.js
+```
+
+Deploy is done by `.github/workflows/deploy-worker.yml` on every push that
+touches `worker/`. The Worker URL is
+`https://bestbondage-nuvio.<your-workers-subdomain>.workers.dev`.
