@@ -174,10 +174,12 @@ export default {
         const target = url.searchParams.get("u");
         const voeCode = url.searchParams.get("voe");
         if (voeCode) {
+          const ipA = await (await fetch("https://api.ipify.org/?format=json")).text();
           const page = await fetchVoePage(`https://voe.sx/e/${voeCode}`);
+          const ipB = await (await fetch("https://api.ipify.org/?format=json")).text();
           if (!page) return json({ error: "no page" });
           const cfg = extractVoePayload(page.html);
-          return json({ page: page.url, source: cfg && cfg.source, direct: cfg && cfg.direct_access_url, hasCfg: !!cfg });
+          return json({ page: page.url, source: cfg && cfg.source, direct: cfg && cfg.direct_access_url, hasCfg: !!cfg, ipA, ipB });
         }
         if (!target) return text("no u");
         const times = Number(url.searchParams.get("n") || 1);
@@ -189,7 +191,7 @@ export default {
               redirect: "follow",
             });
             const buf = new Uint8Array(await r.arrayBuffer());
-            out.push({ status: r.status, ct: r.headers.get("content-type"), len: buf.length, first: String.fromCharCode(...buf.slice(0, 8)) });
+            out.push({ status: r.status, ct: r.headers.get("content-type"), len: buf.length, first: String.fromCharCode(...buf.slice(0, 8)), text: new TextDecoder().decode(buf.slice(0, 200)) });
           } catch (error) {
             out.push({ error: String(error) });
           }
