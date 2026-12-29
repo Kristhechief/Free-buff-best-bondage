@@ -78,10 +78,13 @@ decodes it (no JS execution):
 6. base64 decode to JSON
 
 The JSON has `direct_access_url` (MP4), `source` (HLS master, used only to
-read the height) and `fallback` (extra MP4 files when present). The file
-address is tied to the IP address that loaded the page, so the Worker resolves
-the page itself and proxies the video through `/play/...`. A cached resolve is
-dropped and repeated in the same request if the CDN refuses it.
+read the height) and `fallback` (extra MP4 files when present).
+
+The file address is tied to the IP address that loaded the page. Cloudflare
+gives each new outbound connection its own IP, so the voe CDN often answers
+the file fetch with 403. The Worker resolves the page itself, proxies the video
+through `/play/...`, and tries up to 12 fresh resolves in the same request
+until the CDN accepts the file fetch.
 
 ## Secrets (repository settings)
 
