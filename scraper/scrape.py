@@ -8,9 +8,15 @@ whole library in pages of 100:
 
 Catalogs:
   bv-home                every video, newest first (no duplicates)
-  bv-tag-<slug>          every tag with videos (all tags, no limit, alphabetical)
+  bv-tag-<slug>          every tag listed on https://bestbondagevideos.com/tags/
+                         that has at least one video (all videos, no limit,
+                         alphabetical)
 A video that has more than one tag is listed once in each of its tag catalogs
 and once in Home. It is never listed twice in the same catalog.
+
+The WP tag list also holds thousands of actress/performer names. Those are NOT
+genres: the tag page (/tags/) is the source of truth for which tags are genres,
+so only its slugs become tag catalogs.
 
 Data layout (committed by the GitHub Actions workflow):
   data/catalogs.json              list of catalogs: id, name, url, count
@@ -164,6 +170,31 @@ def fetch_all_tags() -> list[dict]:
     return tags
 
 
+def fetch_site_tag_slugs() -> list[str]:
+    """Tag slugs shown on the site's Tags page (https://bestbondagevideos.com/tags/).
+
+    The page is one HTML page with a link to /tag/<slug>/ for every genre tag.
+    Only these tags are genres; the WP tag list also has actress names.
+    """
+    last_error: Exception | None = None
+    for attempt in range(1, RETRIES + 1):
+        try:
+            request = urllib.request.Request(TAGS_URL, headers=HEADERS)
+            with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+                page = response.read().decode("utf-8", "replace")
+            slugs: list[str] = []
+            for match in re.finditer(r'href="[^"]*/tag/([a-z0-9-]+)/"', page, re.I):
+                slug = match.group(1).lower()
+                if slug not in slugs:
+                    slugs.append(slug)
+            return slugs
+        except Exception as error:  # noqa: BLE001
+            last_error = error
+        if attempt < RETRIES:
+            time.sleep(2 * attempt)
+    raise RuntimeError(f"fetch failed: {TAGS_URL}: {last_error}")
+
+
 # ------------------------------------------------------------------ posts
 
 def poster_from_post(post: dict) -> str:
@@ -299,7 +330,16 @@ def main() -> int:
     if len(sys.argv) > 2 and sys.argv[1] == "--limit-pages":
         limit_pages = int(sys.argv[2])
 
-    tags = fetch_all_tags()
+    site_tag_slugs = set(fetch_site_tag_slugs())
+    if not site_tag_slugs:
+        raise RuntimeError(f"no tags found on {TAGS_URL}; not writing partial data")
+    all_tags = fetch_all_tags()
+    # Only tags listed on the site's Tags page become genre catalogs. Performer
+    # names are WP tags too, but they must not show up in the genre dropdown.
+    tags = [tag for tag in all_tags if tag["slug"] in site_tag_slugs]
+    missing = sorted(site_tag_slugs - {tag["slug"] for tag in tags})
+    if missing:
+        log(f"WARN {len(missing)} site tag(s) not in WP tags: {', '.join(missing)}")
     items, failed = fetch_all_posts(limit_pages)
     if not items:
         raise RuntimeError("no videos fetched")

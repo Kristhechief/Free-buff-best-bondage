@@ -5,8 +5,9 @@ runs on Cloudflare Workers (free plan). Catalog data lives in this GitHub
 repository under `data/` and is refreshed every 15 minutes by GitHub Actions.
 
 - Discover: one catalog named **BestBondageVideos**. The genre dropdown lists
-  every site tag (`Bondage`, `Rope`, `Hogtie`, ...). "All Genres" shows the
-  newest videos.
+  only the tags shown on the site's Tags page
+  (https://bestbondagevideos.com/tags/: `Bondage`, `Rope`, `Hogtie`, ...), not
+  performer names. "All Genres" shows the newest videos.
 - Search: `BestBondageVideos Search` reads the stored title index in GitHub.
   It never searches the live site.
 - Streams: resolved live, only for the title the user clicks.
@@ -20,16 +21,20 @@ The site is WordPress and its public REST API returns the whole library:
 - `GET /wp-json/wp/v2/posts?per_page=100&page=N&_embed=wp:featuredmedia`
   gives every video: title, link, date, tags, thumbnail. All pages are read
   (no page limit, no item limit).
-- `GET /wp-json/wp/v2/tags?per_page=100&page=N` gives every tag.
+- `GET /wp-json/wp/v2/tags?per_page=100&page=N` gives every WP tag. This list
+  also holds thousands of actress/performer names.
+- `GET /tags/` (the site's Tags page) gives the genre tags. Only its tag slugs
+  become catalogs; performer names are dropped from the genre list.
 
 Catalogs:
 
-- `bv-home`: every video, newest first.
-- `bv-tag-<slug>`: every tag that has videos (all of them, no limit), sorted by
-  name.
+- `bv-home`: every video on the site, newest first, no limit.
+- `bv-tag-<slug>`: every tag from the Tags page that has videos (all of them,
+  no limit), sorted by name.
 
-No duplicates: a video is listed at most once in each catalog. A video with
-more than one tag appears once in each of its tag catalogs and once in Home.
+A video is listed at most once in the same catalog. A video with more than one
+tag appears once in each of its tag catalogs and once in Home (the same video
+under several tags is expected).
 
 Files written (committed by the workflow):
 
