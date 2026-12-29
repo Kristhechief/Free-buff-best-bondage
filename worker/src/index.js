@@ -1330,6 +1330,17 @@ async function pumpWithRetry(controller, first, win, reopen, state) {
   }
 }
 
+// Short description of an upstream media answer for the ?debug=1 header.
+function debugMedia(opened) {
+  try {
+    const u = new URL(opened.url);
+    const q = u.searchParams;
+    return `${u.hostname} i=${q.get("i")} asn=${q.get("asn")} sp=${q.get("sp")} f=${q.get("f")} up=${opened.upstream.status}`;
+  } catch {
+    return `up=${opened.upstream.status}`;
+  }
+}
+
 // Answer one upstream media response in the right form for the player.
 function answerMedia(opened, reopen, request, range, rangeInfo) {
   if (range && opened.upstream.status === 200) {
@@ -1368,6 +1379,25 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
 
   // The saved stream entry holds the embed URL and the page URL, so playback
   // skips the bestbondagevideos page fetch and the meta shard fetch.
+  const debug = new URL(request.url).searchParams.get("debug") === "1";
+  const notes = [];
+  const started = Date.now();
+  const answer = (opened, reopen) => {
+    if (debug) {
+      notes.push(`ans:${debugMedia(opened)}`);
+    }
+    const res = answerMedia(opened, reopen, request, range, rangeInfo);
+    if (debug) {
+      notes.push(`mode:${opened.upstream.status === 200 && range ? "slice" : "stream"}`);
+      try {
+        res.headers.set("x-play-debug", notes.join(" | "));
+      } catch {
+        // ignore
+      }
+    }
+    return res;
+  };
+  const tSaved = Date.now();
   const saved = await getStreamCache(env, id);
   const savedEmbed = saved && typeof saved.e === "string" ? saved.e : "";
   let pageUrl = (saved && typeof saved.p === "string" && saved.p) || "";
@@ -1376,6 +1406,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     if (!entry || !entry.p) return text("not found", 404);
     pageUrl = entry.p;
   }
+  if (debug) notes.push(`saved=${Date.now() - tSaved}ms:${savedEmbed ? "e" : pageUrl ? "p" : "none"}`);
 
   // Fast path: reuse the media address that worked for the last request.
   const cached = mediaCache.get(mediaKey);
@@ -1386,7 +1417,8 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     }
     if (opened) {
       cached.expires = Date.now() + MEDIA_CACHE_MS;
-      return answerMedia(opened, makeReopen(cached, null, ""), request, range, rangeInfo);
+      if (debug) notes.push(`fast=${Date.now() - started}ms`);
+      return answer(opened, makeReopen(cached, null, ""), request, range, rangeInfo);
     }
     mediaCache.delete(mediaKey);
   }
@@ -1394,7 +1426,9 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   for (let attempt = 0; attempt < PLAY_TRIES; attempt++) {
     // Resolve fresh: a saved file link belongs to the outbound IP of the
     // request that loaded the page.
+    const tResolve = Date.now();
     const video = await resolveForPlay(env, id, pageUrl, savedEmbed, height);
+    if (debug) notes.push(`resolve=${Date.now() - tResolve}ms try=${attempt}`);
     if (!video) continue;
     const variant = video.variants.find((v) => v.height === height);
     if (!variant) return text("quality not available", 404);
@@ -1425,7 +1459,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
         // Streamtape requires. It caches the file address for fast seeks, so
         // do not put its answer in the Worker media cache.
         opened = await fetchRelayTape(relay, video.embedUrl, range);
-        if (opened) return answerMedia(opened, makeReopen(null, relay, video.embedUrl), request, range, rangeInfo);
+        if (opened) return answer(opened, makeReopen(null, relay, video.embedUrl), request, range, rangeInfo);
         lastError = "adblocktape relay unavailable";
         continue;
       }
@@ -1455,7 +1489,8 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
       };
       if (mediaCache.size >= MEDIA_CACHE_MAX) mediaCache.delete(mediaCache.keys().next().value);
       mediaCache.set(mediaKey, media);
-      return answerMedia(opened, makeReopen(media, null, ""), request, range, rangeInfo);
+      if (debug) notes.push(`fresh=${Date.now() - started}ms`);
+      return answer(opened, makeReopen(media, null, ""), request, range, rangeInfo);
     }
     lastError = "stream unavailable";
   }
