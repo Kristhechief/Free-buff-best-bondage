@@ -47,8 +47,11 @@ const STREAM_CACHE_TTL_S = 12 * 3600;
 // In-memory caches inside one Worker isolate (per Cloudflare location).
 const VOE_CACHE_MS = 2 * 60 * 1000; // video id -> voe file list (IP-bound URLs)
 const CACHE_MAX = 60;
-// How many fresh resolves one playback may try (see handlePlay).
-const PLAY_TRIES = 6;
+// Resolve -> open rounds per playback request before a redirect to a new
+// request (a new request gets a new chance at a good Cloudflare egress IP).
+const PLAY_ROUNDS = 2;
+// Max redirects for one player request.
+const PLAY_MAX_REDIRECTS = 8;
 // A media address that just worked stays valid for a short time. Trying it
 // first makes seeks and repeat Range requests fast.
 const MEDIA_CACHE_MS = 5 * 60 * 1000;
@@ -1488,6 +1491,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   const relay = relayConfig(env);
   let lastError = "video page not available";
   let tapeAttempts = 0;
+  const hop = Math.max(0, parseInt(new URL(request.url).searchParams.get("r") || "0", 10) || 0);
 
   // The saved stream entry holds the embed URL and the page URL, so playback
   // skips the bestbondagevideos page fetch and the meta shard fetch.
@@ -1534,12 +1538,12 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     mediaCache.delete(mediaKey);
   }
 
-  for (let attempt = 0; attempt < PLAY_TRIES; attempt++) {
+  for (let attempt = 0; attempt < PLAY_ROUNDS; attempt++) {
     // Resolve fresh: a saved file link belongs to the outbound IP of the
     // request that loaded the page.
     const tResolve = Date.now();
     const video = await resolveForPlay(env, id, pageUrl, savedEmbed, height);
-    if (debug) notes.push(`resolve=${Date.now() - tResolve}ms try=${attempt}`);
+    if (debug) notes.push(`resolve=${Date.now() - tResolve}ms try=${attempt} hop=${hop}`);
     if (!video) {
       lastError = "stream unavailable";
       continue;
@@ -1577,7 +1581,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
         lastError = relay
           ? "adblocktape relay unavailable"
           : "adblocktape stream is locked to another IP";
-        break;
+        return reply(text(lastError, 502));
       }
       tapeAttempts++;
       if (relay) {
@@ -1619,7 +1623,20 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     }
     lastError = "stream unavailable";
   }
-  return reply(text(lastError, 502));
+
+  // Cloudflare picks the outbound IP for a Worker request at random, and voe's
+  // ASN lookup marks some Cloudflare IPs as ASN 1. A redirect makes the
+  // player send a new request, which draws a new outbound IP.
+  if (hop >= PLAY_MAX_REDIRECTS) return reply(text(lastError, 502));
+  const target = new URL(request.url);
+  target.searchParams.set("r", String(hop + 1));
+  if (debug) notes.push(`redirect@${Date.now() - started}ms`);
+  return reply(
+    new Response(null, {
+      status: 307,
+      headers: { ...corsHeaders(), location: target.toString(), "cache-control": "no-store" },
+    })
+  );
 }
 
 // ------------------------------------------------------------- data access
