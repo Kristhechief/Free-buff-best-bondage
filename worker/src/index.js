@@ -1237,6 +1237,15 @@ async function dbgIp() {
   };
   out.traceCF = await trace("https://www.cloudflare.com/cdn-cgi/trace");
   out.traceTape = await trace("https://adblocktape.wiki/cdn-cgi/trace");
+  out.traceTapeHttp = await trace("http://adblocktape.wiki/cdn-cgi/trace");
+  try {
+    const r = await fetch("http://adblocktape.wiki/e/QreV402m4wi8ja", { headers: { ...PAGE_HEADERS, Referer: `${SITE}/` }, redirect: "follow" });
+    const t = await r.text();
+    const ip = (t.match(/ip=([A-Za-z0-9]+)/) || [])[1] || "?";
+    out.httpEmb = `${r.status}:${r.url.slice(0, 40)}:${ip}`;
+  } catch (error) {
+    out.httpEmb = String(error);
+  }
   const plain = async (url) => {
     try {
       const r = await fetch(url, { headers: { "User-Agent": PAGE_UA } });
