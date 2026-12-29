@@ -53,6 +53,15 @@ const PLAY_TRIES = 12;
 // first makes seeks and repeat Range requests fast.
 const MEDIA_CACHE_MS = 5 * 60 * 1000;
 const MEDIA_CACHE_MAX = 40;
+// A CDN connection sometimes sends response headers, then stops sending
+// bytes. Reconnect for the rest of the byte window after this idle time.
+const PLAY_STALL_MS = 4000;
+// Max reconnects for one playback response.
+const PLAY_RECONNECTS = 6;
+// Tries for one media address before a full fresh resolve.
+const MEDIA_FETCH_TRIES = 2;
+// In-flight fresh resolves, so parallel Range requests share one resolve.
+const resolveLocks = new Map();
 // Must stay the same as STOP_WORDS in scraper/scrape.py.
 const STOP_WORDS = new Set(
   (
@@ -200,7 +209,7 @@ export default {
         return handleStream(env, stripJson(segments[2]), url.origin, ctx);
       }
       if (segments[0] === "play" && segments[1]) {
-        return handlePlay(env, stripJson(segments[1]), segments[2] || "", request);
+        return handlePlay(env, stripJson(segments[1]), segments[2] || "", request, ctx);
       }
       return json({ error: "not found" }, 404);
     } catch (error) {
@@ -425,12 +434,15 @@ async function handleStream(env, id, origin, ctx) {
   const pageTitle = video.title || (cached && cached.t) || id;
   const streams = streamsFromVariants(variants, pageTitle, id, origin);
 
-  // Save the quality list to the GitHub cache for the next click.
+  // Save the quality list and the embed URL to the GitHub cache for the next
+  // click. The embed URL lets playback skip the bestbondagevideos page fetch.
   const entryToSave = {
     t: pageTitle,
     x: now + STREAM_CACHE_TTL_S,
     v: variants.map((variant) => [variant.height, variant.codec]),
   };
+  if (video.embedUrl) entryToSave.e = video.embedUrl;
+  if (entry.p) entryToSave.p = entry.p;
   const task = saveStreamCache(env, id, entryToSave);
   if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
   else await task;
@@ -918,22 +930,29 @@ async function heightFromMaster(masterUrl, referer) {
 }
 
 // Resolve one video: bestbondagevideos page -> voe page -> file list.
-// Returns {title, referer, variants: [{height, codec, url}]}.
-async function resolveVideo(id, entry) {
-  let pageResponse;
-  try {
-    pageResponse = await fetch(entry.p, {
-      headers: { ...PAGE_HEADERS, Referer: `${SITE}/` },
-      redirect: "follow",
-    });
-  } catch {
-    return null;
+// Returns {title, referer, embedUrl, variants: [{height, codec, url}]}.
+// opts.embedUrl skips the bestbondagevideos page fetch (playback uses the
+// saved embed URL). opts.wantHeight skips the HLS master playlist fetch.
+async function resolveVideo(id, entry, opts = {}) {
+  const wantHeight = Number.isFinite(opts.wantHeight) ? opts.wantHeight : null;
+  let embedUrl = typeof opts.embedUrl === "string" ? opts.embedUrl : "";
+  let pageTitle = "";
+  if (!embedUrl) {
+    let pageResponse;
+    try {
+      pageResponse = await fetch(entry.p, {
+        headers: { ...PAGE_HEADERS, Referer: `${SITE}/` },
+        redirect: "follow",
+      });
+    } catch {
+      return null;
+    }
+    if (!pageResponse.ok) return null;
+    const pageHtml = await pageResponse.text();
+    embedUrl = extractEmbedUrl(pageHtml);
+    if (!embedUrl) return null;
+    pageTitle = extractPageTitle(pageHtml);
   }
-  if (!pageResponse.ok) return null;
-  const pageHtml = await pageResponse.text();
-  const embedUrl = extractEmbedUrl(pageHtml);
-  if (!embedUrl) return null;
-  const pageTitle = extractPageTitle(pageHtml);
 
   if (isTapeUrl(embedUrl)) {
     // adblocktape.wiki (Streamtape): one MP4 file, no quality list.
@@ -968,7 +987,10 @@ async function resolveVideo(id, entry) {
   const found = [];
   const direct = typeof config.direct_access_url === "string" ? config.direct_access_url : "";
   if (/^https?:\/\//i.test(direct)) {
-    const height = await heightFromMaster(typeof config.source === "string" ? config.source : "", referer);
+    const height =
+      wantHeight !== null
+        ? wantHeight
+        : await heightFromMaster(typeof config.source === "string" ? config.source : "", referer);
     found.push({ height, codec: "H.264", url: direct });
   }
   if (Array.isArray(config.fallback)) {
@@ -991,20 +1013,25 @@ async function resolveVideo(id, entry) {
   if (!variants.length) return null;
 
   const title = (typeof config.title === "string" && config.title.trim()) || pageTitle || id;
-  return { title, referer, variants };
+  return { title, referer, embedUrl, variants };
 }
 
 // Cached resolve for one Worker isolate. Pass fresh=true to skip the cache
 // (the voe file addresses depend on the fetching IP).
-async function loadVideo(env, id, pageUrl, fresh = false) {
+async function loadVideo(env, id, pageUrl, fresh = false, opts = null) {
   const now = Date.now();
   const hit = voeCache.get(id);
   if (!fresh && hit && hit.expires > now) return hit;
-  const entry = pageUrl ? { p: pageUrl } : await getIndexEntry(env, id);
-  if (!entry || !entry.p) return null;
+  const hasEmbed = !!(opts && typeof opts.embedUrl === "string" && opts.embedUrl);
+  let entry = pageUrl ? { p: pageUrl } : null;
+  if (!entry && !hasEmbed) {
+    entry = await getIndexEntry(env, id);
+    if (!entry || !entry.p) return null;
+  }
+  if (!entry) entry = { p: `${SITE}/` };
   let video = null;
   try {
-    video = await resolveVideo(id, entry);
+    video = await resolveVideo(id, entry, opts || {});
   } catch {
     video = null;
   }
@@ -1134,24 +1161,204 @@ function sliceRangeResponse(upstream, rangeInfo, request) {
   return new Response(transform.readable, { status: 206, headers: responseHeaders });
 }
 
+// Share one fresh resolve between parallel Range requests of the same video.
+function resolveForPlay(env, id, pageUrl, embedUrl, height) {
+  const key = `${id}:${height}:${embedUrl ? "e" : "p"}`;
+  const active = resolveLocks.get(key);
+  if (active) return active;
+  const task = loadVideo(env, id, pageUrl, true, { embedUrl, wantHeight: height }).finally(() => {
+    if (resolveLocks.get(key) === task) resolveLocks.delete(key);
+  });
+  resolveLocks.set(key, task);
+  return task;
+}
+
+// The byte window covered by an upstream media response.
+function windowFromResponse(upstream) {
+  const match = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(upstream.headers.get("content-range") || "");
+  if (match) return { start: Number(match[1]), end: Number(match[2]) };
+  if (upstream.status === 200) {
+    const total = Number(upstream.headers.get("content-length"));
+    if (Number.isFinite(total) && total > 0) return { start: 0, end: total - 1 };
+  }
+  return null;
+}
+
+const READ_TIMEOUT = Symbol("read timeout");
+
+// Read one chunk from a stream reader. Resolves READ_TIMEOUT when no chunk
+// arrives within the time limit.
+function readChunk(reader, ms) {
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(READ_TIMEOUT), ms);
+  });
+  return Promise.race([
+    reader.read().then((result) => (result.done ? null : result.value)),
+    timeout,
+  ]).finally(() => clearTimeout(timer));
+}
+
+// Fetch the byte window [from, to] again after an upstream connection fails or
+// stalls. Returns the upstream response, or null.
+function makeReopen(media, relay, embedUrl) {
+  return async (from, to) => {
+    const range = `bytes=${from}-${to}`;
+    let opened = null;
+    try {
+      opened = relay ? await fetchRelayTape(relay, embedUrl, range) : await fetchMediaUrl(media, range);
+    } catch {
+      opened = null;
+    }
+    if (!opened || !opened.upstream.body) {
+      try {
+        await opened?.upstream?.body?.cancel();
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+    // A full-file answer cannot fill a later window without skipping bytes.
+    if (opened.upstream.status === 200 && from > 0) {
+      try {
+        await opened.upstream.body.cancel();
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+    return opened.upstream;
+  };
+}
+
+// Relay an upstream media body to the player. When the CDN connection sends
+// nothing for PLAY_STALL_MS, open a new fetch for the bytes that are still
+// missing and continue. The player sees one normal response.
+function retryStreamResponse(upstream, win, reopen) {
+  const responseHeaders = new Headers({
+    ...corsHeaders(),
+    "content-type": upstream.headers.get("content-type") || "video/mp4",
+    "accept-ranges": "bytes",
+    "cache-control": "no-store",
+  });
+  for (const name of ["content-length", "content-range"]) {
+    const value = upstream.headers.get(name);
+    if (value) responseHeaders.set(name, value);
+  }
+  const state = { canceled: false, reader: null };
+  const body = new ReadableStream({
+    start(controller) {
+      pumpWithRetry(controller, upstream, win, reopen, state).catch(() => {
+        try {
+          controller.error(new Error("stream interrupted"));
+        } catch {
+          // already closed
+        }
+      });
+    },
+    cancel() {
+      state.canceled = true;
+      try {
+        state.reader?.cancel();
+      } catch {
+        // ignore
+      }
+    },
+  });
+  return new Response(body, { status: upstream.status, headers: responseHeaders });
+}
+
+async function pumpWithRetry(controller, first, win, reopen, state) {
+  let next = win.start;
+  let current = first;
+  let reconnects = 0;
+  while (next <= win.end) {
+    if (state.canceled) return;
+    const reader = current.body.getReader();
+    state.reader = reader;
+    try {
+      while (next <= win.end) {
+        const chunk = await readChunk(reader, PLAY_STALL_MS);
+        if (chunk === READ_TIMEOUT || state.canceled) break;
+        if (chunk === null) break;
+        const left = win.end - next + 1;
+        const data = chunk.length > left ? chunk.subarray(0, left) : chunk;
+        if (data.length) {
+          controller.enqueue(data);
+          next += data.length;
+        }
+      }
+    } catch {
+      // Connection error: reconnect below.
+    } finally {
+      state.reader = null;
+      try {
+        await reader.cancel();
+      } catch {
+        // ignore
+      }
+    }
+    if (next > win.end || state.canceled) break;
+    reconnects++;
+    if (reconnects > PLAY_RECONNECTS) {
+      try {
+        controller.error(new Error("upstream media stalled"));
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    let reopened = null;
+    try {
+      reopened = await reopen(next, win.end);
+    } catch {
+      reopened = null;
+    }
+    if (reopened && reopened.body) {
+      current = reopened;
+    } else {
+      // Short pause, then try the reconnect again.
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    }
+  }
+  if (!state.canceled) {
+    try {
+      controller.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+// Answer one upstream media response in the right form for the player.
+function answerMedia(opened, reopen, request, range, rangeInfo) {
+  if (range && opened.upstream.status === 200) {
+    const sliced = sliceRangeResponse(opened.upstream, rangeInfo, request);
+    if (sliced) return sliced;
+  }
+  const win = windowFromResponse(opened.upstream);
+  if (request.method !== "HEAD" && win && reopen) {
+    return retryStreamResponse(opened.upstream, win, reopen);
+  }
+  return passThroughResponse(opened.upstream, request);
+}
+
 // Proxy one video request for the player (including Range requests).
 //
 // voe and adblocktape tie the file link to the IP that loaded the embed page.
 // Cloudflare gives each new outbound connection its own IP, so the CDN often
 // answers the file fetch with "403 Forbidden" even though the link is right. A
-// new page load is a new chance, and a wrong guess fails quickly. Keep
-// resolving and fetching until the CDN accepts the file fetch. A media address
-// that just worked is tried first, so seeks and follow-up Range requests do
-// not need a new resolve.
-async function handlePlay(env, id, qualityPart, request) {
+// new page load is a new chance. Keep resolving and fetching until the CDN
+// accepts the file fetch. A media address that just worked is tried first, so
+// seeks and follow-up Range requests do not need a new resolve. The embed URL
+// saved with the quality list lets playback skip the video page fetch.
+async function handlePlay(env, id, qualityPart, request, ctx) {
   if (!ID_RE.test(id)) return text("bad id", 404);
   const qualityText = String(qualityPart).replace(/\.mp4$/i, "");
   const heightMatch = qualityText.match(/^(\d{3,4})p$/i);
   if (!heightMatch && qualityText.toLowerCase() !== "auto") return text("bad quality", 400);
   const height = heightMatch ? Number(heightMatch[1]) : 0;
 
-  const entry = await getIndexEntry(env, id);
-  if (!entry || !entry.p) return text("not found", 404);
   const range = request.headers.get("range");
   const rangeInfo = parseRangeHeader(range);
   const mediaKey = `${id}:${height}`;
@@ -1159,21 +1366,27 @@ async function handlePlay(env, id, qualityPart, request) {
   let lastError = "video page not available";
   let tapeAttempts = 0;
 
-  const answer = (opened) => {
-    if (range && opened.upstream.status === 200) {
-      const sliced = sliceRangeResponse(opened.upstream, rangeInfo, request);
-      if (sliced) return sliced;
-    }
-    return passThroughResponse(opened.upstream, request);
-  };
+  // The saved stream entry holds the embed URL and the page URL, so playback
+  // skips the bestbondagevideos page fetch and the meta shard fetch.
+  const saved = await getStreamCache(env, id);
+  const savedEmbed = saved && typeof saved.e === "string" ? saved.e : "";
+  let pageUrl = (saved && typeof saved.p === "string" && saved.p) || "";
+  if (!savedEmbed && !pageUrl) {
+    const entry = await getIndexEntry(env, id);
+    if (!entry || !entry.p) return text("not found", 404);
+    pageUrl = entry.p;
+  }
 
   // Fast path: reuse the media address that worked for the last request.
   const cached = mediaCache.get(mediaKey);
   if (cached && cached.expires > Date.now()) {
-    const opened = await fetchMediaUrl(cached, range);
+    let opened = null;
+    for (let t = 0; t < MEDIA_FETCH_TRIES && !opened; t++) {
+      opened = await fetchMediaUrl(cached, range);
+    }
     if (opened) {
       cached.expires = Date.now() + MEDIA_CACHE_MS;
-      return answer(opened);
+      return answerMedia(opened, makeReopen(cached, null, ""), request, range, rangeInfo);
     }
     mediaCache.delete(mediaKey);
   }
@@ -1181,10 +1394,21 @@ async function handlePlay(env, id, qualityPart, request) {
   for (let attempt = 0; attempt < PLAY_TRIES; attempt++) {
     // Resolve fresh: a saved file link belongs to the outbound IP of the
     // request that loaded the page.
-    const video = await loadVideo(env, id, entry.p, true);
+    const video = await resolveForPlay(env, id, pageUrl, savedEmbed, height);
     if (!video) continue;
     const variant = video.variants.find((v) => v.height === height);
     if (!variant) return text("quality not available", 404);
+
+    // Older cache entries have no embed URL. Save it for the next playback.
+    if (ctx && typeof ctx.waitUntil === "function" && saved && !savedEmbed && video.embedUrl) {
+      const updated = {
+        ...saved,
+        e: video.embedUrl,
+        x: Math.max(Number(saved.x) || 0, Math.floor(Date.now() / 1000) + STREAM_CACHE_TTL_S),
+      };
+      if (pageUrl) updated.p = pageUrl;
+      ctx.waitUntil(saveStreamCache(env, id, updated));
+    }
 
     let opened = null;
     if (variant.kind === "tape") {
@@ -1201,33 +1425,37 @@ async function handlePlay(env, id, qualityPart, request) {
         // Streamtape requires. It caches the file address for fast seeks, so
         // do not put its answer in the Worker media cache.
         opened = await fetchRelayTape(relay, video.embedUrl, range);
-        if (opened) return answer(opened);
+        if (opened) return answerMedia(opened, makeReopen(null, relay, video.embedUrl), request, range, rangeInfo);
         lastError = "adblocktape relay unavailable";
         continue;
       }
       // Streamtape locks the CDN file to the IP/network that loaded the embed.
       // Cloudflare loads adblocktape.wiki over IPv6 (AS132892) and reaches the
       // tapecontent CDN over IPv4 (AS13335), so the CDN refuses the file fetch.
-      const embed = await fetchTapeEmbed(video.embedUrl, entry.p);
+      const embed = await fetchTapeEmbed(video.embedUrl, pageUrl || `${SITE}/`);
       if (embed) {
         opened = await resolveTapeMedia(embed.link, embed.referer, range);
       }
     } else {
-      opened = await fetchMediaUrl(
-        { url: variant.url, referer: video.referer || `${SITE}/`, kind: "voe" },
-        range
-      );
+      for (let t = 0; t < MEDIA_FETCH_TRIES && !opened; t++) {
+        opened = await fetchMediaUrl(
+          { url: variant.url, referer: video.referer || `${SITE}/`, kind: "voe" },
+          range
+        );
+      }
     }
 
     if (opened) {
-      if (mediaCache.size >= MEDIA_CACHE_MAX) mediaCache.delete(mediaCache.keys().next().value);
-      mediaCache.set(mediaKey, {
+      const media = {
         expires: Date.now() + MEDIA_CACHE_MS,
         url: opened.url,
         referer: opened.referer,
         kind: opened.kind,
-      });
-      return answer(opened);
+        embedUrl: video.embedUrl || savedEmbed || "",
+      };
+      if (mediaCache.size >= MEDIA_CACHE_MAX) mediaCache.delete(mediaCache.keys().next().value);
+      mediaCache.set(mediaKey, media);
+      return answerMedia(opened, makeReopen(media, null, ""), request, range, rangeInfo);
     }
     lastError = "stream unavailable";
   }
