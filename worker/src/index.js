@@ -213,6 +213,9 @@ export default {
       if (segments[0] === "dbgsock") {
         return dbgSock(url.searchParams.get("mode") || "host", url.searchParams.get("u") || "");
       }
+      if (segments[0] === "dbgraw") {
+        return dbgRaw();
+      }
       if (segments[0] === "dbgloc") {
         const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
         if (!embed) return json({ e: "embed failed" });
@@ -1214,6 +1217,128 @@ async function handlePlay(env, id, qualityPart, request) {
     lastError = "stream unavailable";
   }
   return text(lastError, 502);
+}
+
+async function socketFullHttp(target, headers, maxBytes = 400000) {
+  const u = new URL(target);
+  const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+  const hostname = u.hostname.replace(/^\[|\]$/g, "");
+  const socket = connect(
+    { hostname, port },
+    { secureTransport: u.protocol === "https:" ? "on" : "off" }
+  );
+  await socket.opened;
+  const lines = [
+    `GET ${u.pathname}${u.search} HTTP/1.1`,
+    `Host: ${u.host}`,
+    "Connection: close",
+    "Accept-Encoding: identity",
+  ];
+  for (const [k, v] of Object.entries(headers || {})) lines.push(`${k}: ${v}`);
+  const writer = socket.writable.getWriter();
+  await writer.write(new TextEncoder().encode(lines.join("\r\n") + "\r\n\r\n"));
+  const reader = socket.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  while (total < maxBytes) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.length;
+  }
+  try {
+    await reader.cancel();
+  } catch {}
+  try {
+    writer.releaseLock();
+  } catch {}
+  try {
+    socket.close();
+  } catch {}
+  const all = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    all.set(c, off);
+    off += c.length;
+  }
+  let headEnd = -1;
+  for (let i = 0; i + 3 < all.length; i++) {
+    if (all[i] === 13 && all[i + 1] === 10 && all[i + 2] === 13 && all[i + 3] === 10) {
+      headEnd = i;
+      break;
+    }
+  }
+  const headText = headEnd === -1 ? "" : new TextDecoder("latin1").decode(all.subarray(0, headEnd));
+  let body = headEnd === -1 ? all : all.subarray(headEnd + 4);
+  const headLines = headText.split("\r\n");
+  const statusLine = headLines.shift() || "";
+  const headerMap = {};
+  for (const line of headLines) {
+    const idx = line.indexOf(":");
+    if (idx > 0) headerMap[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+  }
+  if ((headerMap["transfer-encoding"] || "").toLowerCase().includes("chunked")) {
+    const out = [];
+    let pos = 0;
+    while (pos < body.length) {
+      let lineEnd = -1;
+      for (let i = pos; i + 1 < body.length; i++) {
+        if (body[i] === 13 && body[i + 1] === 10) {
+          lineEnd = i;
+          break;
+        }
+      }
+      if (lineEnd === -1) break;
+      const sizeText = new TextDecoder("latin1").decode(body.subarray(pos, lineEnd)).split(";")[0].trim();
+      const size = parseInt(sizeText, 16);
+      if (!Number.isFinite(size) || size <= 0) break;
+      const start = lineEnd + 2;
+      out.push(body.subarray(start, Math.min(start + size, body.length)));
+      pos = start + size + 2;
+    }
+    let len = 0;
+    for (const c of out) len += c.length;
+    const merged = new Uint8Array(len);
+    let p = 0;
+    for (const c of out) {
+      merged.set(c, p);
+      p += c.length;
+    }
+    body = merged;
+  }
+  return { statusLine, headers: headerMap, body };
+}
+
+async function dbgRaw() {
+  const out = {};
+  const headers = {
+    "User-Agent": PAGE_UA,
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+    Referer: `${SITE}/`,
+  };
+  try {
+    const page = await socketFullHttp("https://adblocktape.wiki/e/QreV402m4wi8ja", headers);
+    out.embedStatus = page.statusLine;
+    const html = new TextDecoder().decode(page.body);
+    out.htmlLen = html.length;
+    const link = extractStreamtapeLink(html);
+    out.link = link.slice(0, 130);
+    if (!link) return json(out);
+    const gate = await socketFullHttp(link, { "User-Agent": PAGE_UA, Accept: "*/*", Referer: "https://adblocktape.wiki/" }, 2000);
+    out.gateStatus = gate.statusLine;
+    out.gateHeaders = gate.headers;
+    const loc = gate.headers.location || "";
+    out.loc = loc.slice(0, 80);
+    if (!loc) return json(out);
+    const r = await fetch(loc, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: "https://adblocktape.wiki/", Range: "bytes=0-1023" } });
+    const b = await r.arrayBuffer();
+    out.fetchStatus = r.status;
+    out.fetchBody = new TextDecoder().decode(b.slice(0, 160));
+  } catch (error) {
+    out.error = String((error && error.message) || error);
+  }
+  return json(out);
 }
 
 async function socketHttpGet(target, headers, readLimit = 4096) {
