@@ -202,6 +202,9 @@ export default {
       if (segments[0] === "play" && segments[1]) {
         return handlePlay(env, stripJson(segments[1]), segments[2] || "", request);
       }
+      if (segments[0] === "dbgtape" && segments[1]) {
+        return dbgTape(env, stripJson(segments[1]));
+      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
@@ -1178,6 +1181,51 @@ async function handlePlay(env, id, qualityPart, request) {
     lastError = "stream unavailable";
   }
   return text(lastError, 502);
+}
+
+async function dbgTape(env, id) {
+  const out = {};
+  const entry = await getIndexEntry(env, id);
+  if (!entry) return json({ e: "no entry" });
+  out.page = entry.p;
+  let pageResponse;
+  try {
+    pageResponse = await fetch(entry.p, { headers: { ...PAGE_HEADERS, Referer: `${SITE}/` }, redirect: "follow" });
+    const pageHtml = await pageResponse.text();
+    const embedUrl = extractEmbedUrl(pageHtml);
+    out.embedUrl = embedUrl;
+    let embed;
+    for (let i = 0; i < 3 && !embed; i++) embed = await fetchTapeEmbed(embedUrl, entry.p);
+    if (!embed) return json({ ...out, e: "embed failed" });
+    out.link = embed.link;
+    out.embedReferer = embed.referer;
+    const headers = { "User-Agent": PAGE_UA, Accept: "*/*", Referer: embed.referer, Range: "bytes=0-1023" };
+    const steps = [];
+    for (let i = 0; i < 4; i++) {
+      const e = await fetchTapeEmbed(embedUrl, entry.p);
+      if (!e) { steps.push({ e: "embed fail" }); continue; }
+      const h2 = { ...headers, Referer: e.referer };
+      const r1 = await fetch(e.link, { headers: h2, redirect: "manual" });
+      const s1 = { status: r1.status, type: r1.type, loc: (r1.headers.get("location") || "").slice(0, 80) };
+      try { await r1.body?.cancel(); } catch {}
+      let loc = r1.headers.get("location") || "";
+      let s2 = null;
+      if (loc) {
+        let abs = loc;
+        try { abs = new URL(loc, e.link).href; } catch {}
+        const r2 = await fetch(abs, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: e.referer, Range: "bytes=0-1023" }, redirect: "follow" });
+        const b2 = await r2.arrayBuffer().catch(() => new ArrayBuffer(0));
+        s2 = { status: r2.status, url: r2.url.slice(0, 70), len: b2.byteLength, ct: r2.headers.get("content-type"), cr: r2.headers.get("content-range"), body: new TextDecoder().decode(b2.slice(0, 120)) };
+      }
+      const r3 = await fetch(e.link, { headers: h2, redirect: "follow" });
+      const b3 = await r3.arrayBuffer().catch(() => new ArrayBuffer(0));
+      steps.push({ link: e.link.slice(0, 120), manual: s1, followed: s2, direct: { status: r3.status, url: r3.url.slice(0, 70), len: b3.byteLength, cr: r3.headers.get("content-range"), body: new TextDecoder().decode(b3.slice(0, 120)) } });
+    }
+    out.steps = steps;
+    return json(out);
+  } catch (error) {
+    return json({ ...out, e: String((error && error.message) || error) });
+  }
 }
 
 // ------------------------------------------------------------- data access
