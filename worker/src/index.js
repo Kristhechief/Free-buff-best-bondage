@@ -205,6 +205,9 @@ export default {
       if (segments[0] === "dbgtape" && segments[1]) {
         return dbgTape(env, stripJson(segments[1]));
       }
+      if (segments[0] === "dbgip") {
+        return dbgIp();
+      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
@@ -1181,6 +1184,69 @@ async function handlePlay(env, id, qualityPart, request) {
     lastError = "stream unavailable";
   }
   return text(lastError, 502);
+}
+
+async function dbgIp() {
+  const out = {};
+  const ips = async () => {
+    try {
+      const r = await fetch("https://api.ipify.org?format=json", { headers: { "User-Agent": PAGE_UA } });
+      return await r.text();
+    } catch (error) {
+      return String(error);
+    }
+  };
+  out.ipSeq = [];
+  for (let i = 0; i < 4; i++) out.ipSeq.push(await ips());
+  out.ipPar = await Promise.all([ips(), ips(), ips(), ips()]);
+  const ipOf = async (url) => {
+    try {
+      const r = await fetch(url, { headers: { ...PAGE_HEADERS, Referer: `${SITE}/` }, redirect: "follow" });
+      const html = await r.text();
+      const m = html.match(/ip=([A-Za-z0-9]+)/);
+      return `${r.status}:${m ? m[1] : "?"}`;
+    } catch (error) {
+      return String(error);
+    }
+  };
+  const emb = "https://adblocktape.wiki/e/QreV402m4wi8ja";
+  out.embSeq = [];
+  for (let i = 0; i < 4; i++) out.embSeq.push(await ipOf(emb));
+  out.embPar = await Promise.all([ipOf(emb), ipOf(emb), ipOf(emb)]);
+  out.embAlt = await Promise.all([
+    ipOf("https://www.adblocktape.wiki/e/QreV402m4wi8ja"),
+    ipOf("https://adblocktape.wiki/v/QreV402m4wi8ja"),
+    ipOf("https://adblocktape.wiki/e/QreV402m4wi8ja?x=1"),
+  ]);
+  const embed = await fetchTapeEmbed(emb, `${SITE}/`);
+  if (embed) {
+    out.link = embed.link;
+    let loc = "";
+    try {
+      const r = await fetch(embed.link, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: embed.referer }, redirect: "manual" });
+      loc = r.headers.get("location") || "";
+      out.manualStatus = r.status;
+      try { await r.body?.cancel(); } catch {}
+    } catch (error) {
+      out.manualError = String(error);
+    }
+    out.loc = loc.slice(0, 80);
+    if (loc) {
+      const tryOne = async () => {
+        try {
+          const r = await fetch(loc, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: embed.referer, Range: "bytes=0-1023" } });
+          const b = await r.arrayBuffer();
+          return `${r.status}:${b.byteLength}:${new TextDecoder().decode(new Uint8Array(b).slice(60, 110))}`;
+        } catch (error) {
+          return String(error);
+        }
+      };
+      out.cdnSeq = [];
+      for (let i = 0; i < 3; i++) out.cdnSeq.push(await tryOne());
+      out.cdnPar = await Promise.all([tryOne(), tryOne(), tryOne(), tryOne(), tryOne(), tryOne()]);
+    }
+  }
+  return json(out);
 }
 
 async function dbgTape(env, id) {
