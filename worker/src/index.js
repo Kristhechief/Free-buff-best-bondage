@@ -15,11 +15,11 @@
 // string expression. This Worker reads that link (no JS execution), follows
 // the 302 to the tapecontent CDN file and proxies the bytes the same way.
 //
-// Both sites tie the file link to the IP address that loaded the embed page.
-// The Worker resolves the page itself for every playback. Cloudflare uses a
-// different outbound IP for each new connection, and the CDN accepts the file
-// only when it matches, so handlePlay tries fresh resolves until the CDN
-// accepts the file fetch.
+// voe also writes the ASN of the calling IP into the file link; its database
+// lists some Cloudflare outbound IPs as ASN 1, and the CDN then refuses the
+// file. handlePlay checks the link, resolves fresh and in parallel, waits for
+// the first byte and retries the media fetch, and redirects the player to a
+// new request when the outbound IP is not usable.
 
 const SITE = "https://bestbondagevideos.com";
 const SITE_NAME = "BestBondageVideos";
@@ -1003,8 +1003,7 @@ async function resolveVideo(id, entry, opts = {}) {
       wantHeight !== null
         ? wantHeight
         : await heightFromMaster(typeof config.source === "string" ? config.source : "", referer);
-    const directFixed = withCloudflareAsn(direct);
-    found.push({ height, codec: "H.264", url: directFixed, asnOk: linkAsnOk(directFixed) });
+    found.push({ height, codec: "H.264", url: direct, asnOk: linkAsnOk(direct) });
   }
   if (Array.isArray(config.fallback)) {
     for (const row of config.fallback) {
@@ -1013,12 +1012,11 @@ async function resolveVideo(id, entry, opts = {}) {
       if (typeof file !== "string" || !/^https?:\/\//i.test(file)) continue;
       if (row.type && !/mp4/i.test(String(row.type))) continue;
       const label = parseInt(String(row.label || "").replace(/\D+/g, ""), 10);
-      const fileFixed = withCloudflareAsn(file);
       found.push({
         height: Number.isFinite(label) && label > 0 ? label : 0,
         codec: "H.264",
-        url: fileFixed,
-        asnOk: linkAsnOk(fileFixed),
+        url: file,
+        asnOk: linkAsnOk(file),
       });
     }
   }
@@ -1161,25 +1159,14 @@ function sliceRangeResponse(upstream, rangeInfo, request) {
 }
 
 // voe puts the ASN of the calling IP in its file links. Its lookup marks some
-// Cloudflare addresses as ASN 1 (unknown), and the CDN then refuses the file.
-// The Worker always leaves through Cloudflare's ASN, so rewrite the asn
-// parameter to Cloudflare's ASN. A link is usable when it has no asn.
+// Cloudflare addresses as ASN 1 (unknown); the CDN then refuses the file. A
+// link is usable when it has no asn or Cloudflare's ASN.
 function linkAsnOk(url) {
   try {
     const asn = new URL(url).searchParams.get("asn");
     return !asn || asn === CLOUDFLARE_ASN;
   } catch {
     return false;
-  }
-}
-
-function withCloudflareAsn(url) {
-  try {
-    const parsed = new URL(url);
-    if (parsed.searchParams.has("asn")) parsed.searchParams.set("asn", CLOUDFLARE_ASN);
-    return parsed.href;
-  } catch {
-    return url;
   }
 }
 
@@ -1438,17 +1425,6 @@ async function pumpWithRetry(controller, firstBody, win, reopen, state) {
   }
 }
 
-// Short description of an upstream media answer for the ?debug=1 header.
-function debugMedia(opened) {
-  try {
-    const u = new URL(opened.url);
-    const q = u.searchParams;
-    return `${u.hostname} i=${q.get("i")} asn=${q.get("asn")} sp=${q.get("sp")} f=${q.get("f")} up=${opened.upstream.status} open=${opened.opens || 0}:${opened.openMs ?? 0}ms`;
-  } catch {
-    return `up=${opened.upstream.status}`;
-  }
-}
-
 // Answer one upstream media response in the right form for the player.
 function answerMedia(opened, reopen, request, range, rangeInfo) {
   const upstream = opened.upstream;
@@ -1508,45 +1484,22 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
 
   // The saved stream entry holds the embed URL and the page URL, so playback
   // skips the bestbondagevideos page fetch and the meta shard fetch.
-  const debug = new URL(request.url).searchParams.get("debug") === "1";
-  const notes = [];
-  const started = Date.now();
-  const reply = (res) => {
-    if (debug) {
-      try {
-        res.headers.set("x-play-debug", notes.join(" | "));
-      } catch {
-        // ignore
-      }
-    }
-    return res;
-  };
-  const answer = (opened, reopen) => {
-    if (debug) {
-      notes.push(`ans:${debugMedia(opened)}`);
-      notes.push(`mode:${opened.upstream.status === 200 && range ? "slice" : "stream"}`);
-    }
-    return reply(answerMedia(opened, reopen, request, range, rangeInfo));
-  };
-  const tSaved = Date.now();
   const saved = await getStreamCache(env, id);
   const savedEmbed = saved && typeof saved.e === "string" ? saved.e : "";
   let pageUrl = (saved && typeof saved.p === "string" && saved.p) || "";
   if (!savedEmbed && !pageUrl) {
     const entry = await getIndexEntry(env, id);
-    if (!entry || !entry.p) return reply(text("not found", 404));
+    if (!entry || !entry.p) return text("not found", 404);
     pageUrl = entry.p;
   }
-  if (debug) notes.push(`saved=${Date.now() - tSaved}ms:${savedEmbed ? "e" : pageUrl ? "p" : "none"}`);
 
   // Fast path: reuse the media address that worked for the last request.
   const cached = mediaCache.get(mediaKey);
   if (cached && cached.expires > Date.now()) {
     const opened = await openMediaTries(cached, range);
-    if (debug) notes.push(`fast=${opened ? `${opened.opens}:${opened.openMs}ms` : "fail"}@${Date.now() - started}ms`);
     if (opened) {
       cached.expires = Date.now() + MEDIA_CACHE_MS;
-      return answer(opened, makeReopen(cached, null, ""));
+      return answerMedia(opened, makeReopen(cached, null, ""), request, range, rangeInfo);
     }
     mediaCache.delete(mediaKey);
   }
@@ -1554,24 +1507,14 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   for (let attempt = 0; attempt < PLAY_ROUNDS; attempt++) {
     // Resolve fresh: a saved file link belongs to the outbound IP of the
     // request that loaded the page.
-    const tResolve = Date.now();
     const video = await resolveForPlay(env, id, pageUrl, savedEmbed, height);
-    if (debug) notes.push(`resolve=${Date.now() - tResolve}ms try=${attempt} hop=${hop}`);
     if (!video) {
       lastError = "stream unavailable";
       continue;
     }
     const variant = video.variants.find((v) => v.height === height);
-    if (!variant) return reply(text("quality not available", 404));
+    if (!variant) return text("quality not available", 404);
     if (variant.kind !== "tape" && variant.asnOk === false) {
-      if (debug) {
-        try {
-          const q = new URL(variant.url).searchParams;
-          notes.push(`badAsn asn=${q.get("asn")} i=${q.get("i")}`);
-        } catch {
-          notes.push("badAsn");
-        }
-      }
       lastError = "stream unavailable";
       continue;
     }
@@ -1594,7 +1537,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
         lastError = relay
           ? "adblocktape relay unavailable"
           : "adblocktape stream is locked to another IP";
-        return reply(text(lastError, 502));
+        return text(lastError, 502);
       }
       tapeAttempts++;
       if (relay) {
@@ -1602,7 +1545,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
         // Streamtape requires. It caches the file address for fast seeks, so
         // do not put its answer in the Worker media cache.
         opened = await openGated(await fetchRelayTape(relay, video.embedUrl, range), range);
-        if (opened) return answer(opened, makeReopen(null, relay, video.embedUrl));
+        if (opened) return answerMedia(opened, makeReopen(null, relay, video.embedUrl), request, range, rangeInfo);
         lastError = "adblocktape relay unavailable";
         continue;
       }
@@ -1619,8 +1562,6 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
         range
       );
     }
-    if (debug) notes.push(`open=${opened ? `${opened.opens}:${opened.openMs}ms` : "fail"}@${Date.now() - started}ms`);
-
     if (opened) {
       const media = {
         expires: Date.now() + MEDIA_CACHE_MS,
@@ -1631,8 +1572,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
       };
       if (mediaCache.size >= MEDIA_CACHE_MAX) mediaCache.delete(mediaCache.keys().next().value);
       mediaCache.set(mediaKey, media);
-      if (debug) notes.push(`fresh=${Date.now() - started}ms`);
-      return answer(opened, makeReopen(media, null, ""));
+      return answerMedia(opened, makeReopen(media, null, ""), request, range, rangeInfo);
     }
     lastError = "stream unavailable";
   }
@@ -1640,16 +1580,13 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   // Cloudflare picks the outbound IP for a Worker request at random, and voe's
   // ASN lookup marks some Cloudflare IPs as ASN 1. A redirect makes the
   // player send a new request, which draws a new outbound IP.
-  if (hop >= PLAY_MAX_REDIRECTS) return reply(text(lastError, 502));
+  if (hop >= PLAY_MAX_REDIRECTS) return text(lastError, 502);
   const target = new URL(request.url);
   target.searchParams.set("r", String(hop + 1));
-  if (debug) notes.push(`redirect@${Date.now() - started}ms`);
-  return reply(
-    new Response(null, {
-      status: 307,
-      headers: { ...corsHeaders(), location: target.toString(), "cache-control": "no-store" },
-    })
-  );
+  return new Response(null, {
+    status: 307,
+    headers: { ...corsHeaders(), location: target.toString(), "cache-control": "no-store" },
+  });
 }
 
 // ------------------------------------------------------------- data access

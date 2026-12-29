@@ -80,11 +80,14 @@ decodes it (no JS execution):
 The JSON has `direct_access_url` (MP4), `source` (HLS master, used only to
 read the height) and `fallback` (extra MP4 files when present).
 
-The file address is tied to the IP address that loaded the page. Cloudflare
-gives each new outbound connection its own IP, so the voe CDN often answers
-the file fetch with 403. The Worker resolves the page itself, proxies the video
-through `/play/...`, and tries up to 12 fresh resolves in the same request
-until the CDN accepts the file fetch.
+The file address is tied to the IP address that loaded the page. voe also
+writes the ASN of that IP into the link, and the CDN checks it. voe's database
+lists some Cloudflare outbound IPs as ASN 1 (unknown), and the CDN then refuses
+the file (403, or headers with no bytes). The Worker resolves the page itself,
+checks the link's ASN, runs fresh resolves in parallel, waits for the first
+byte and retries the fetch. When the Worker's outbound IP is not usable,
+`/play` redirects (307) to a new request (up to 8 times) so the player gets a
+new outbound IP, then returns 502.
 
 ### Streams: adblocktape.wiki (Streamtape)
 
@@ -128,9 +131,20 @@ The relay accepts only adblocktape/Streamtape hosts and needs the
 
 The media address that worked for a request is kept in Worker memory for 5
 minutes. The next Range request (a seek) tries that address first, so it does
-not need a new page resolve. If a CDN ignores the Range header and answers 200
-with the whole file, the Worker skips the bytes before the requested position
-and returns a normal 206 window (`Content-Range`, `Content-Length`).
+not need a new page resolve. Each media fetch must send its first byte within
+2.5 seconds; a fetch that only sends headers is cancelled and tried again.
+When a stream stops sending bytes, the Worker reconnects for the missing byte
+window, so the player keeps one normal 206 response. If a CDN ignores the
+Range header and answers 200 with the whole file, the Worker skips the bytes
+before the requested position and returns a normal 206 window (`Content-Range`,
+`Content-Length`).
+
+### What the Worker cannot fix
+
+voe's ASN check and Streamtape's IP lock both fail for some Cloudflare outbound
+IPs. Without the relay secrets, adblocktape titles return 502, and voe playback
+works only when Cloudflare's outbound IP is accepted (the Worker retries and
+redirects to get one). A relay on one fixed IP outside Cloudflare fixes both.
 
 ## Secrets (repository settings)
 
