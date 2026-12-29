@@ -1199,6 +1199,20 @@ async function dbgIp() {
   out.ipSeq = [];
   for (let i = 0; i < 4; i++) out.ipSeq.push(await ips());
   out.ipPar = await Promise.all([ips(), ips(), ips(), ips()]);
+  const trace = async (url) => {
+    try {
+      const r = await fetch(url, { headers: { "User-Agent": PAGE_UA } });
+      const t = await r.text();
+      const ip = (t.match(/^ip=(.+)$/m) || [])[1] || "?";
+      const loc = (t.match(/^loc=(.+)$/m) || [])[1] || "?";
+      return `${r.status}:${ip}:${loc}`;
+    } catch (error) {
+      return String(error);
+    }
+  };
+  out.traceCF = await trace("https://www.cloudflare.com/cdn-cgi/trace");
+  out.traceTape = await trace("https://adblocktape.wiki/cdn-cgi/trace");
+  out.traceV4 = await trace("https://ipv4.icanhazip.com");
   const ipOf = async (url) => {
     try {
       const r = await fetch(url, { headers: { ...PAGE_HEADERS, Referer: `${SITE}/` }, redirect: "follow" });
