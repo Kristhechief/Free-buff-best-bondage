@@ -914,18 +914,24 @@ async function fetchRelayTape(relay, embedUrl, range) {
 
 // Fetch a direct media address. Returns the upstream response when the CDN
 // accepts it (200 or 206), otherwise null.
-async function fetchMediaUrl(media, range) {
+async function fetchMediaUrl(media, range, info) {
   const headers = {
     "User-Agent": PAGE_UA,
     Accept: "*/*",
     Referer: media.referer || `${SITE}/`,
   };
   if (range) headers.Range = range;
+  const t0 = Date.now();
   let upstream = null;
   try {
     upstream = await fetch(media.url, { headers, redirect: "follow" });
   } catch {
     upstream = null;
+  }
+  if (info) {
+    info.headMs = Date.now() - t0;
+    info.status = upstream ? upstream.status : -1;
+    info.ct = upstream ? upstream.headers.get("content-type") || "" : "";
   }
   if (!upstream) return null;
   if (upstream.ok || upstream.status === 206) {
@@ -1278,10 +1284,11 @@ function bodyFromFirst(first, reader) {
 // outbound IP sends headers, then no bytes; treat that as a failed try.
 // Returns opened with {win, reader, first}, opened as-is when there is nothing
 // to gate (no body, or a 200 answer to a Range request), or null.
-async function openGated(opened, range, gateMs = PLAY_GATE_MS) {
+async function openGated(opened, range, gateMs = PLAY_GATE_MS, info = null) {
   if (!opened) return null;
   const upstream = opened.upstream;
   const body = upstream.body;
+  const t0 = Date.now();
   if (!body) return opened;
   if (range && upstream.status === 200) return opened;
   const win = windowFromResponse(upstream);
@@ -1292,6 +1299,10 @@ async function openGated(opened, range, gateMs = PLAY_GATE_MS) {
     first = await readChunk(reader, gateMs);
   } catch {
     first = null;
+  }
+  if (info) {
+    info.gateMs = Date.now() - t0;
+    info.gate = first === READ_TIMEOUT ? "to" : first === null ? "eof" : "ok";
   }
   if (first === READ_TIMEOUT || first === null) {
     try {
@@ -1306,16 +1317,16 @@ async function openGated(opened, range, gateMs = PLAY_GATE_MS) {
 
 // Open one media URL with several gated tries. Each fetch is a new outbound
 // connection, so a link tied to another IP can still work on the next try.
-async function openMediaTries(media, range) {
+async function openMediaTries(media, range, info = null) {
   const started = Date.now();
   for (let t = 0; t < PLAY_OPEN_TRIES; t++) {
     let opened = null;
     try {
-      opened = await fetchMediaUrl(media, range);
+      opened = await fetchMediaUrl(media, range, info);
     } catch {
       opened = null;
     }
-    const gated = await openGated(opened, range);
+    const gated = await openGated(opened, range, PLAY_GATE_MS, info);
     if (gated) {
       gated.openMs = Date.now() - started;
       gated.opens = t + 1;
@@ -1533,13 +1544,15 @@ function dropColoMedia(ctx, id, height) {
   ctx.waitUntil(caches.default.delete(coloMediaKey(id, height)).catch(() => {}));
 }
 
-function playRedirect(request, nextHop) {
+function playRedirect(request, nextHop, info = null) {
   const target = new URL(request.url);
   target.searchParams.set("r", String(nextHop));
-  return new Response(null, {
-    status: 307,
-    headers: { ...corsHeaders(), location: target.toString(), "cache-control": "no-store" },
-  });
+  const headers = { ...corsHeaders(), location: target.toString(), "cache-control": "no-store" };
+  if (info) {
+    info.hop = nextHop - 1;
+    headers["x-play-hop"] = JSON.stringify(info);
+  }
+  return new Response(null, { status: 307, headers });
 }
 
 // Proxy one video request for the player (including Range requests).
@@ -1569,6 +1582,8 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   let lastError = "video page not available";
   let tapeAttempts = 0;
   const hop = Math.max(0, parseInt(new URL(request.url).searchParams.get("r") || "0", 10) || 0);
+  const dbg = new URL(request.url).searchParams.has("dbg");
+  const newInfo = () => (dbg ? {} : null);
 
   // Saved media address: isolate memory first, then the colo cache.
   let media = null;
@@ -1584,7 +1599,11 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
 
   // Fast path for seeks and follow-up requests: one media fetch, no page load.
   if (media && hop < PLAY_MEDIA_HOPS) {
-    const opened = await openMediaTries(media, range);
+    const info = newInfo();
+    const t0 = Date.now();
+    const opened = await openMediaTries(media, range, info);
+    if (info) info.mode = "cached";
+    if (info) info.ms = Date.now() - t0;
     if (opened) {
       media.expires = Date.now() + MEDIA_CACHE_MS;
       rememberMedia(mediaKey, media);
@@ -1592,7 +1611,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
       return answerMedia(opened, makeReopen(media, null, ""), request, range, rangeInfo);
     }
     if (hop + 1 >= PLAY_MAX_REDIRECTS) return text("stream unavailable", 502);
-    return playRedirect(request, hop + 1);
+    return playRedirect(request, hop + 1, info);
   }
   if (media) {
     // The saved address failed on several outbound connections in a row, so it
@@ -1677,7 +1696,18 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
       };
       rememberMedia(mediaKey, resolvedMedia);
       saveColoMedia(ctx, id, height, resolvedMedia);
-      opened = await openMediaTries(resolvedMedia, range);
+      const info = newInfo();
+      const t0 = Date.now();
+      opened = await openMediaTries(resolvedMedia, range, info);
+      if (info) {
+        info.mode = "fresh";
+        info.ms = Date.now() - t0;
+        info.lastHop = info.hop;
+      }
+      if (!opened && info) {
+        if (hop + 1 >= PLAY_MAX_REDIRECTS) return text("stream unavailable", 502);
+        return playRedirect(request, hop + 1, info);
+      }
     }
     if (opened) {
       const used = {
