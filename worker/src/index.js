@@ -174,6 +174,29 @@ export default {
         const target = url.searchParams.get("u");
         const voeCode = url.searchParams.get("voe");
         if (voeCode) {
+          const media = Number(url.searchParams.get("media") || 0);
+          const gap = Number(url.searchParams.get("gap") || 0);
+          if (media) {
+            const page = await fetchVoePage(`https://voe.sx/e/${voeCode}`);
+            const cfg = page && extractVoePayload(page.html);
+            const d = cfg && cfg.direct_access_url;
+            if (!d) return json({ error: "no cfg" });
+            const tok = (d.match(/[?&]i=([^&]+)/) || [])[1];
+            const log = [];
+            const t0 = Date.now();
+            for (let i = 0; i < media; i++) {
+              let st = "err";
+              try {
+                const r = await fetch(d, { headers: { "User-Agent": PAGE_UA, Referer: "https://brittanytotalunder.com/", Accept: "*/*", Range: "bytes=0-1500" } });
+                st = r.status;
+                await r.body?.cancel();
+              } catch {}
+              log.push(`${st}@${Date.now() - t0}`);
+              if (st === 200 || st === 206) break;
+              if (gap) await new Promise((res) => setTimeout(res, gap));
+            }
+            return json({ tok, log });
+          }
           const tries = Number(url.searchParams.get("try") || 1);
           const log = [];
           const t0 = Date.now();
