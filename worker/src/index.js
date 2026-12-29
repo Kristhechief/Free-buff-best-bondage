@@ -211,7 +211,7 @@ export default {
         return dbgIp();
       }
       if (segments[0] === "dbgsock") {
-        return dbgSock(url.searchParams.get("mode") || "host");
+        return dbgSock(url.searchParams.get("mode") || "host", url.searchParams.get("u") || "");
       }
       if (segments[0] === "dbgloc") {
         const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
@@ -1276,19 +1276,31 @@ async function socketHttpGet(target, headers, readLimit = 4096) {
   return { statusLine: headerText.split("\r\n")[0] || "", headers: headerText, body: bodyText, bodyLen: body.length };
 }
 
-async function dbgSock(mode) {
+async function dbgSock(mode, encoded) {
   const out = {};
-  const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
-  if (!embed) return json({ e: "embed failed" });
-  const r = await fetch(embed.link, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: embed.referer }, redirect: "manual" });
-  const loc = r.headers.get("location") || "";
-  try { await r.body?.cancel(); } catch {}
+  let loc = "";
+  let referer = "https://adblocktape.wiki/";
+  if (encoded) {
+    try {
+      loc = atob(encoded);
+    } catch {
+      loc = "";
+    }
+  }
+  if (!loc) {
+    const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
+    if (!embed) return json({ e: "embed failed" });
+    const r = await fetch(embed.link, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: embed.referer }, redirect: "manual" });
+    loc = r.headers.get("location") || "";
+    referer = embed.referer;
+    try { await r.body?.cancel(); } catch {}
+  }
   out.loc = loc.slice(0, 80);
   if (!loc) return json(out);
   const headers = {
     "User-Agent": PAGE_UA,
     Accept: "*/*",
-    Referer: embed.referer,
+    Referer: referer,
     Range: "bytes=0-1023",
   };
   try {
