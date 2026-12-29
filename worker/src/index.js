@@ -21,6 +21,8 @@
 // only when it matches, so handlePlay tries fresh resolves until the CDN
 // accepts the file fetch.
 
+import { connect } from "cloudflare:sockets";
+
 const SITE = "https://bestbondagevideos.com";
 const SITE_NAME = "BestBondageVideos";
 
@@ -207,6 +209,9 @@ export default {
       }
       if (segments[0] === "dbgip") {
         return dbgIp();
+      }
+      if (segments[0] === "dbgsock") {
+        return dbgSock(url.searchParams.get("mode") || "host");
       }
       if (segments[0] === "dbgloc") {
         const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
@@ -1209,6 +1214,95 @@ async function handlePlay(env, id, qualityPart, request) {
     lastError = "stream unavailable";
   }
   return text(lastError, 502);
+}
+
+async function socketHttpGet(target, headers, readLimit = 4096) {
+  const u = new URL(target);
+  const port = u.port ? Number(u.port) : u.protocol === "https:" ? 443 : 80;
+  const hostname = u.hostname.replace(/^\[|\]$/g, "");
+  const socket = connect(
+    { hostname, port },
+    { secureTransport: u.protocol === "https:" ? "on" : "off" }
+  );
+  await socket.opened;
+  const lines = [
+    `GET ${u.pathname}${u.search} HTTP/1.1`,
+    `Host: ${u.host}`,
+    "Connection: close",
+    "Accept-Encoding: identity",
+  ];
+  for (const [k, v] of Object.entries(headers || {})) lines.push(`${k}: ${v}`);
+  const writer = socket.writable.getWriter();
+  await writer.write(new TextEncoder().encode(lines.join("\r\n") + "\r\n\r\n"));
+  const reader = socket.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  let headerText = "";
+  let body = new Uint8Array(0);
+  let headerEnd = -1;
+  while (total < readLimit) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.length;
+    if (headerEnd === -1) {
+      const joined = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) {
+        joined.set(c, off);
+        off += c.length;
+      }
+      let text = "";
+      for (let i = 0; i < Math.min(joined.length, 8192); i++) text += String.fromCharCode(joined[i]);
+      headerEnd = text.indexOf("\r\n\r\n");
+      if (headerEnd !== -1) {
+        headerText = text.slice(0, headerEnd);
+        body = joined.subarray(headerEnd + 4);
+        break;
+      }
+    }
+  }
+  try {
+    await reader.cancel();
+  } catch {}
+  try {
+    await writer.close();
+  } catch {}
+  try {
+    socket.close();
+  } catch {}
+  let bodyText = "";
+  for (let i = 0; i < Math.min(body.length, 200); i++) bodyText += String.fromCharCode(body[i]);
+  return { statusLine: headerText.split("\r\n")[0] || "", headers: headerText, body: bodyText, bodyLen: body.length };
+}
+
+async function dbgSock(mode) {
+  const out = {};
+  const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
+  if (!embed) return json({ e: "embed failed" });
+  const r = await fetch(embed.link, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: embed.referer }, redirect: "manual" });
+  const loc = r.headers.get("location") || "";
+  try { await r.body?.cancel(); } catch {}
+  out.loc = loc.slice(0, 80);
+  if (!loc) return json(out);
+  const headers = {
+    "User-Agent": PAGE_UA,
+    Accept: "*/*",
+    Referer: embed.referer,
+    Range: "bytes=0-1023",
+  };
+  try {
+    if (mode === "v6") {
+      const v6 = loc.replace(/^https:\/\/[^/]+/, "https://[2001:41d0:602:b39::]");
+      out.try = v6.slice(0, 70);
+      out.result = await socketHttpGet(v6, headers);
+    } else {
+      out.result = await socketHttpGet(loc, headers);
+    }
+  } catch (error) {
+    out.error = String((error && error.message) || error);
+  }
+  return json(out);
 }
 
 async function dbgIp() {
