@@ -1181,10 +1181,12 @@ function resolveForPlay(env, id, pageUrl, embedUrl, height) {
   };
   const task = new Promise((resolve) => {
     let left = RESOLVE_RACES;
+    let fallback = null;
     const done = (video) => {
       left--;
+      if (video) fallback = video;
       if (video && usable(video)) resolve(video);
-      else if (left <= 0) resolve(null);
+      else if (left <= 0) resolve(fallback);
     };
     for (let i = 0; i < RESOLVE_RACES; i++) {
       loadVideo(env, id, pageUrl, true, { embedUrl, wantHeight: height }).then(done, () => done(null));
@@ -1545,6 +1547,14 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     const variant = video.variants.find((v) => v.height === height);
     if (!variant) return reply(text("quality not available", 404));
     if (variant.kind !== "tape" && variant.asnOk === false) {
+      if (debug) {
+        try {
+          const q = new URL(variant.url).searchParams;
+          notes.push(`badAsn asn=${q.get("asn")} i=${q.get("i")}`);
+        } catch {
+          notes.push("badAsn");
+        }
+      }
       lastError = "stream unavailable";
       continue;
     }
