@@ -1493,7 +1493,54 @@ async function handleDebug(env, id, heightPart) {
     rounds.push(row);
   }
   const fetches = [];
-  if (good) {
+  if (good && heightPart.endsWith("p")) {
+    // Parallel mode: fire 8 fetches at the same time (each needs its own
+    // outbound connection), 3 batches.
+    for (let b = 0; b < 3; b++) {
+      const t0 = Date.now();
+      const batch = await Promise.all(
+        Array.from({ length: 8 }, () => (async () => {
+          let status = 0;
+          let firstMs = -1;
+          let bytes = 0;
+          const ac = new AbortController();
+          const hard = setTimeout(() => ac.abort(), 3500);
+          try {
+            const r = await fetch(good.url, {
+              headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: good.referer, Range: "bytes=0-1023" },
+              signal: ac.signal,
+            });
+            status = r.status;
+            if (r.body && r.status === 206) {
+              const rd = r.body.getReader();
+              const c = await rd.read();
+              if (c && c.value) {
+                bytes = c.value.length;
+                firstMs = Date.now() - t0;
+              }
+              try {
+                await rd.cancel();
+              } catch {
+                // ignore
+              }
+            } else {
+              try {
+                await r.body?.cancel();
+              } catch {
+                // ignore
+              }
+            }
+          } catch {
+            status = -1;
+          } finally {
+            clearTimeout(hard);
+          }
+          return { status, firstMs, bytes };
+        })())
+      );
+      fetches.push({ batch: b, ms: Date.now() - t0, results: batch });
+    }
+  } else if (good) {
     for (let i = 0; i < 8; i++) {
       const t0 = Date.now();
       let status = 0;
