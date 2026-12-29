@@ -804,48 +804,37 @@ async function fetchTapeEmbed(embedUrl, referer) {
   return { html, url: finalUrl, link, referer: embedReferer };
 }
 
-// Turn a Streamtape get_video link into the media address: the link answers
-// 302 to the tapecontent CDN file. The Range header is sent to the file only.
+// Fetch a Streamtape get_video link: it answers 302 to the tapecontent CDN
+// file. Follow the redirect inside this request so the Range header reaches
+// the file. Returns the accepted upstream response.
 async function resolveTapeMedia(embedLink, embedReferer, range) {
   const headers = {
     "User-Agent": PAGE_UA,
     Accept: "*/*",
     Referer: embedReferer,
   };
-  let redirect;
+  if (range) headers.Range = range;
+  let upstream = null;
   try {
-    redirect = await fetch(embedLink, { headers, redirect: "manual" });
+    upstream = await fetch(embedLink, { headers, redirect: "follow" });
   } catch {
-    return null;
+    upstream = null;
   }
-  let mediaUrl = "";
-  if (redirect.status >= 300 && redirect.status < 400) {
-    const location = redirect.headers.get("location");
-    if (location) {
-      try {
-        mediaUrl = new URL(location, embedLink).href;
-      } catch {
-        mediaUrl = "";
-      }
-    }
-    try {
-      await redirect.body?.cancel();
-    } catch {
-      // ignore
-    }
-  } else if (redirect.ok) {
-    // The get_video link answered with the file itself.
-    return { upstream: redirect, url: embedLink, referer: embedReferer, kind: "tape" };
-  } else {
-    try {
-      await redirect.body?.cancel();
-    } catch {
-      // ignore
-    }
-    return null;
+  if (!upstream) return null;
+  if (upstream.ok || upstream.status === 206) {
+    return {
+      upstream,
+      url: upstream.url || embedLink,
+      referer: embedReferer,
+      kind: "tape",
+    };
   }
-  if (!mediaUrl) return null;
-  return fetchMediaUrl({ url: mediaUrl, referer: embedReferer, kind: "tape" }, range);
+  try {
+    await upstream.body?.cancel();
+  } catch {
+    // ignore
+  }
+  return null;
 }
 
 // Fetch a direct media address. Returns the upstream response when the CDN
