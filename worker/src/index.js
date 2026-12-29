@@ -220,6 +220,9 @@ export default {
       if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
         return handleStream(env, stripJson(segments[2]), url.origin, ctx);
       }
+      if (segments[0] === "dbgplay" && segments[1]) {
+        return handleDebug(env, stripJson(segments[1]), segments[2] || "720");
+      }
       if (segments[0] === "play" && segments[1]) {
         return handlePlay(env, stripJson(segments[1]), segments[2] || "", request, ctx);
       }
@@ -1456,6 +1459,83 @@ function answerMedia(opened, reopen, request, range, rangeInfo) {
     return retryStreamResponse(upstream.status, responseHeaders, body, win, reopen);
   }
   return new Response(body, { status: upstream.status, headers: responseHeaders });
+}
+
+// Temporary diagnostics for playback tuning. Remove after tuning.
+async function handleDebug(env, id, heightPart) {
+  const height = Number(String(heightPart).replace(/p$/i, "")) || 720;
+  const saved = await getStreamCache(env, id);
+  const embed = saved && typeof saved.e === "string" ? saved.e : "";
+  const pageUrl = saved && typeof saved.p === "string" ? saved.p : "";
+  const rounds = [];
+  let good = null;
+  for (let i = 0; i < 4; i++) {
+    const t0 = Date.now();
+    let video = null;
+    try {
+      video = await loadVideo(env, id, pageUrl, true, { embedUrl: embed, wantHeight: height });
+    } catch {
+      video = null;
+    }
+    const variant = video && video.variants && video.variants.find((v) => v.height === height);
+    const row = { ms: Date.now() - t0 };
+    if (variant) {
+      try {
+        const u = new URL(variant.url);
+        row.asn = u.searchParams.get("asn");
+        row.i = u.searchParams.get("i");
+      } catch {
+        // ignore
+      }
+      row.ok = variant.asnOk !== false;
+      if (row.ok && !good) good = { url: variant.url, referer: video.referer };
+    }
+    rounds.push(row);
+  }
+  const fetches = [];
+  if (good) {
+    for (let i = 0; i < 8; i++) {
+      const t0 = Date.now();
+      let status = 0;
+      let headMs = -1;
+      let firstMs = -1;
+      let bytes = 0;
+      const ac = new AbortController();
+      const hard = setTimeout(() => ac.abort(), 4000);
+      try {
+        const r = await fetch(good.url, {
+          headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: good.referer, Range: "bytes=0-1023" },
+          signal: ac.signal,
+        });
+        headMs = Date.now() - t0;
+        status = r.status;
+        if (r.body) {
+          const rd = r.body.getReader();
+          let timer;
+          const timeout = new Promise((res) => {
+            timer = setTimeout(() => res("TO"), 2000);
+          });
+          const c = await Promise.race([rd.read(), timeout]);
+          clearTimeout(timer);
+          if (c !== "TO" && c && c.value) {
+            bytes = c.value.length;
+            firstMs = Date.now() - t0;
+          }
+          try {
+            await rd.cancel();
+          } catch {
+            // ignore
+          }
+        }
+      } catch {
+        status = -1;
+      } finally {
+        clearTimeout(hard);
+      }
+      fetches.push({ headMs, status, firstMs, bytes });
+    }
+  }
+  return json({ id, height, embed: !!embed, rounds, good: !!good, fetches });
 }
 
 // Proxy one video request for the player (including Range requests).
