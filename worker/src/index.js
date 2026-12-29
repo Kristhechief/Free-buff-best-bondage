@@ -9,9 +9,11 @@
 // decodes that payload (no JS execution), reads the direct MP4 address and
 // proxies the bytes for the player through `/play/...`.
 //
-// The voe file address is tied to the IP address that loaded the page, so the
-// Worker resolves the page itself for every playback (cached for a few minutes
-// inside one isolate, and fetched fresh again when the CDN refuses it).
+// The voe file address is tied to the IP address that loaded the page. The
+// Worker resolves the page itself for every playback. Cloudflare uses a
+// different outbound IP for each new connection, and the voe CDN accepts the
+// file only when it matches, so handlePlay tries fresh resolves until the CDN
+// accepts the file fetch.
 
 const SITE = "https://bestbondagevideos.com";
 const SITE_NAME = "BestBondageVideos";
@@ -37,8 +39,12 @@ const SEARCH_KEY_LEN = 2;
 // How long a saved quality list stays valid in the GitHub stream cache.
 const STREAM_CACHE_TTL_S = 12 * 3600;
 // In-memory caches inside one Worker isolate (per Cloudflare location).
-const VOE_CACHE_MS = 8 * 60 * 1000; // video id -> voe file list (IP-bound URLs)
+const VOE_CACHE_MS = 2 * 60 * 1000; // video id -> voe file list (IP-bound URLs)
+const EMBED_CACHE_MS = 60 * 60 * 1000; // video page -> player embed URL
+const VOE_MIRROR_MS = 10 * 60 * 1000; // voe embed code -> mirror domain
 const CACHE_MAX = 60;
+// How many fresh resolves one playback may try (see handlePlay).
+const PLAY_TRIES = 12;
 // Must stay the same as STOP_WORDS in scraper/scrape.py.
 const STOP_WORDS = new Set(
   (
@@ -150,6 +156,8 @@ const SEARCH_CATALOGS = [
 
 const dataCache = new Map();
 const voeCache = new Map(); // video id -> {expires, title, referer, variants: [{height, codec, url}]}
+const embedCache = new Map(); // video id -> {embedUrl, pageTitle, expires}
+const voeMirrorCache = new Map(); // voe embed code -> {origin, expires}
 
 export default {
   async fetch(request, env, ctx) {
@@ -169,88 +177,6 @@ export default {
 
       if (segments.length === 0) {
         return text(`${SITE_NAME} addon for Nuvio. Manifest: /manifest.json\n`);
-      }
-      if (segments[0] === "dbg") {
-        const target = url.searchParams.get("u");
-        const voeCode = url.searchParams.get("voe");
-        if (voeCode) {
-          const media = Number(url.searchParams.get("media") || 0);
-          const gap = Number(url.searchParams.get("gap") || 0);
-          if (media) {
-            const page = await fetchVoePage(`https://voe.sx/e/${voeCode}`);
-            const cfg = page && extractVoePayload(page.html);
-            const d = cfg && cfg.direct_access_url;
-            if (!d) return json({ error: "no cfg" });
-            const tok = (d.match(/[?&]i=([^&]+)/) || [])[1];
-            const log = [];
-            const t0 = Date.now();
-            if (url.searchParams.has("par")) {
-              const rs = await Promise.all(
-                Array.from({ length: media }, async () => {
-                  try {
-                    const r = await fetch(d, { headers: { "User-Agent": PAGE_UA, Referer: "https://brittanytotalunder.com/", Accept: "*/*", Range: "bytes=0-1500" } });
-                    await r.body?.cancel();
-                    return r.status;
-                  } catch {
-                    return "err";
-                  }
-                })
-              );
-              return json({ tok, par: rs });
-            }
-            const extra = {};
-            if (url.searchParams.get("hdr") === "close") { extra.Connection = "close"; extra["Keep-Alive"] = "timeout=0"; }
-            for (let i = 0; i < media; i++) {
-              let st = "err";
-              try {
-                const r = await fetch(d, { headers: { "User-Agent": PAGE_UA, Referer: "https://brittanytotalunder.com/", Accept: "*/*", Range: "bytes=0-1500", ...extra } });
-                st = r.status;
-                await r.body?.cancel();
-              } catch {}
-              log.push(`${st}@${Date.now() - t0}`);
-              if (st === 200 || st === 206) break;
-              if (gap) await new Promise((res) => setTimeout(res, gap));
-            }
-            return json({ tok, log });
-          }
-          const tries = Number(url.searchParams.get("try") || 1);
-          const log = [];
-          const t0 = Date.now();
-          for (let i = 0; i < tries; i++) {
-            const page = await fetchVoePage(`https://voe.sx/e/${voeCode}`);
-            if (!page) { log.push("no-page"); continue; }
-            const cfg = extractVoePayload(page.html);
-            const d = cfg && cfg.direct_access_url;
-            if (!d) { log.push("no-cfg"); continue; }
-            const tok = (d.match(/[?&]i=([^&]+)/) || [])[1];
-            let st = "err";
-            try {
-              const r = await fetch(d, { headers: { "User-Agent": PAGE_UA, Referer: "https://brittanytotalunder.com/", Accept: "*/*", Range: "bytes=0-1500" } });
-              st = r.status;
-              await r.body?.cancel();
-            } catch {}
-            log.push(`${tok}:${st}@${Date.now() - t0}ms`);
-            if (st === 200 || st === 206) return json({ ok: true, tries: i + 1, log, direct: d });
-            if (i === tries - 1) return json({ ok: false, tries, log, direct: d });
-          }
-          return json({ ok: false, tries, log });
-        }
-        if (!target) return text("no u");
-        const times = Number(url.searchParams.get("n") || 1);
-        const out = [];
-        for (let i = 0; i < times; i++) {
-          try {
-            const r = await fetch(target, {
-              headers: { "User-Agent": PAGE_UA, Referer: "https://brittanytotalunder.com/", Accept: "*/*", Range: "bytes=0-1500" },
-              redirect: "follow",
-            });
-            const buf = new Uint8Array(await r.arrayBuffer());
-            out.push({ status: r.status, ct: r.headers.get("content-type"), len: buf.length, first: String.fromCharCode(...buf.slice(0, 8)), text: new TextDecoder().decode(buf.slice(0, 200)) });
-          } catch (error) {
-            out.push({ error: String(error) });
-          }
-        }
-        return json(out);
       }
       if (segments.length === 1 && stripJson(segments[0]) === "manifest") {
         return handleManifest(env);
@@ -714,14 +640,9 @@ function extractVoePayload(html) {
 }
 
 // Follow the JS redirect pages of voe until the player page is reached.
-async function fetchVoePage(embedUrl) {
-  let current;
-  try {
-    current = new URL(embedUrl, SITE).href;
-  } catch {
-    return null;
-  }
-  let referer = `${SITE}/`;
+async function followVoe(startUrl, startReferer) {
+  let current = startUrl;
+  let referer = startReferer;
   for (let attempt = 0; attempt < 8; attempt++) {
     let response;
     try {
@@ -763,6 +684,40 @@ async function fetchVoePage(embedUrl) {
   return null;
 }
 
+// voe.sx redirects to a mirror domain that changes from time to time. Remember
+// the mirror of each embed code, so the next resolve needs only one request.
+async function fetchVoePage(embedUrl) {
+  let parsed;
+  try {
+    parsed = new URL(embedUrl, SITE);
+  } catch {
+    return null;
+  }
+  const codeMatch = parsed.pathname.match(/\/e\/([A-Za-z0-9_-]+)/);
+  const code = codeMatch ? codeMatch[1] : "";
+  if (code) {
+    const hit = voeMirrorCache.get(code);
+    if (hit && hit.expires > Date.now()) {
+      const page = await followVoe(`${hit.origin}/e/${code}`, `${SITE}/`);
+      if (page && extractVoePayload(page.html)) return page;
+      voeMirrorCache.delete(code);
+    }
+  }
+  const page = await followVoe(parsed.href, `${SITE}/`);
+  if (page && code) {
+    try {
+      const origin = new URL(page.url).origin;
+      if (origin.startsWith("https://")) {
+        if (voeMirrorCache.size >= CACHE_MAX) voeMirrorCache.delete(voeMirrorCache.keys().next().value);
+        voeMirrorCache.set(code, { origin, expires: Date.now() + VOE_MIRROR_MS });
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return page;
+}
+
 // Read the highest quality from an HLS master playlist (small text file).
 async function heightFromMaster(masterUrl, referer) {
   if (!masterUrl) return 0;
@@ -787,20 +742,28 @@ async function heightFromMaster(masterUrl, referer) {
 // Resolve one video: bestbondagevideos page -> voe page -> file list.
 // Returns {title, referer, variants: [{height, codec, url}]}.
 async function resolveVideo(id, entry) {
-  let pageResponse;
-  try {
-    pageResponse = await fetch(entry.p, {
-      headers: { ...PAGE_HEADERS, Referer: `${SITE}/` },
-      redirect: "follow",
-    });
-  } catch {
-    return null;
+  const now = Date.now();
+  let cached = embedCache.get(id);
+  if (!cached || cached.expires <= now) {
+    let pageResponse;
+    try {
+      pageResponse = await fetch(entry.p, {
+        headers: { ...PAGE_HEADERS, Referer: `${SITE}/` },
+        redirect: "follow",
+      });
+    } catch {
+      return null;
+    }
+    if (!pageResponse.ok) return null;
+    const pageHtml = await pageResponse.text();
+    const embedUrl = extractEmbedUrl(pageHtml);
+    if (!embedUrl) return null;
+    cached = { embedUrl, pageTitle: extractPageTitle(pageHtml), expires: now + EMBED_CACHE_MS };
+    if (embedCache.size >= CACHE_MAX) embedCache.delete(embedCache.keys().next().value);
+    embedCache.set(id, cached);
   }
-  if (!pageResponse.ok) return null;
-  const pageHtml = await pageResponse.text();
-  const embedUrl = extractEmbedUrl(pageHtml);
-  if (!embedUrl) return null;
-  const pageTitle = extractPageTitle(pageHtml);
+  const embedUrl = cached.embedUrl;
+  const pageTitle = cached.pageTitle;
 
   const voe = await fetchVoePage(embedUrl);
   if (!voe) return null;
@@ -866,6 +829,12 @@ async function loadVideo(env, id, pageUrl, fresh = false) {
 
 // Proxy one video request for the player. Resolves the video page, gets the
 // voe file address, and streams the answer (including Range requests) back.
+//
+// voe ties the file address to the IP that loaded the voe page. Cloudflare
+// gives each new outbound connection its own IP, so the voe CDN often answers
+// the file fetch with "403 Forbidden" even though the address is right. A new
+// page load is a new chance, and a wrong guess fails quickly. Keep resolving
+// and fetching until the CDN accepts the file fetch.
 async function handlePlay(env, id, qualityPart, request) {
   if (!ID_RE.test(id)) return text("bad id", 404);
   const qualityText = String(qualityPart).replace(/\.mp4$/i, "");
@@ -875,22 +844,14 @@ async function handlePlay(env, id, qualityPart, request) {
 
   const entry = await getIndexEntry(env, id);
   if (!entry || !entry.p) return text("not found", 404);
-  let video = await loadVideo(env, id, entry.p);
-  if (!video) return text("video page not available", 502);
-
   const range = request.headers.get("range");
-  let lastError = "stream unavailable";
-  for (let attempt = 0; attempt < 3; attempt++) {
-    // A cached resolve holds voe links tied to the IP that loaded the page. If
-    // that link stops working, resolve again in this same request.
-    if (attempt > 0) {
-      voeCache.delete(id);
-      video = await loadVideo(env, id, entry.p, true);
-      if (!video) {
-        lastError = "video page not available";
-        continue;
-      }
-    }
+  let lastError = "video page not available";
+
+  for (let attempt = 0; attempt < PLAY_TRIES; attempt++) {
+    // Always resolve fresh: a saved file address belongs to the outbound IP
+    // of the request that resolved it.
+    const video = await loadVideo(env, id, entry.p, true);
+    if (!video) continue;
     const variant = video.variants.find((v) => v.height === height);
     if (!variant) return text("quality not available", 404);
 
@@ -900,7 +861,7 @@ async function handlePlay(env, id, qualityPart, request) {
       Referer: video.referer || `${SITE}/`,
     };
     if (range) headers.Range = range;
-    let upstream;
+    let upstream = null;
     try {
       upstream = await fetch(variant.url, { headers, redirect: "follow" });
     } catch {
@@ -920,26 +881,6 @@ async function handlePlay(env, id, qualityPart, request) {
       const body = request.method === "HEAD" ? null : upstream.body;
       return new Response(body, { status: upstream.status, headers: responseHeaders });
     }
-    // The resolved address may have expired or be tied to another IP: drop it
-    // and resolve again.
-    voeCache.delete(id);
-    lastError = "stream unavailable";
-    if (new URL(request.url).searchParams.has("dbg")) {
-      let bodyText = "";
-      let status = "none";
-      let where = "";
-      if (upstream) {
-        status = String(upstream.status);
-        where = upstream.url;
-        try {
-          bodyText = (await upstream.text()).slice(0, 400);
-        } catch {
-          // ignore
-        }
-      }
-      lastError = `attempt${attempt} upstream=${status} where=${where} body=${JSON.stringify(bodyText)} referer=${video.referer}`;
-      return text(lastError, 502);
-    }
     if (upstream) {
       try {
         await upstream.body?.cancel();
@@ -947,6 +888,7 @@ async function handlePlay(env, id, qualityPart, request) {
         // ignore
       }
     }
+    lastError = "stream unavailable";
   }
   return text(lastError, 502);
 }
