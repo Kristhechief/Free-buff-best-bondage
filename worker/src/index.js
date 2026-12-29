@@ -842,6 +842,22 @@ async function handlePlay(env, id, qualityPart, request) {
     // and resolve again.
     voeCache.delete(id);
     lastError = "stream unavailable";
+    if (new URL(request.url).searchParams.has("dbg")) {
+      let bodyText = "";
+      let status = "none";
+      let where = "";
+      if (upstream) {
+        status = String(upstream.status);
+        where = upstream.url;
+        try {
+          bodyText = (await upstream.text()).slice(0, 400);
+        } catch {
+          // ignore
+        }
+      }
+      lastError = `attempt${attempt} upstream=${status} where=${where} body=${JSON.stringify(bodyText)} referer=${video.referer}`;
+      return text(lastError, 502);
+    }
     if (upstream) {
       try {
         await upstream.body?.cancel();
