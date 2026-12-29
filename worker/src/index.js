@@ -1492,11 +1492,8 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   const debug = new URL(request.url).searchParams.get("debug") === "1";
   const notes = [];
   const started = Date.now();
-  const answer = (opened, reopen) => {
-    const res = answerMedia(opened, reopen, request, range, rangeInfo);
+  const reply = (res) => {
     if (debug) {
-      notes.push(`ans:${debugMedia(opened)}`);
-      notes.push(`mode:${opened.upstream.status === 200 && range ? "slice" : "stream"}`);
       try {
         res.headers.set("x-play-debug", notes.join(" | "));
       } catch {
@@ -1505,13 +1502,20 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     }
     return res;
   };
+  const answer = (opened, reopen) => {
+    if (debug) {
+      notes.push(`ans:${debugMedia(opened)}`);
+      notes.push(`mode:${opened.upstream.status === 200 && range ? "slice" : "stream"}`);
+    }
+    return reply(answerMedia(opened, reopen, request, range, rangeInfo));
+  };
   const tSaved = Date.now();
   const saved = await getStreamCache(env, id);
   const savedEmbed = saved && typeof saved.e === "string" ? saved.e : "";
   let pageUrl = (saved && typeof saved.p === "string" && saved.p) || "";
   if (!savedEmbed && !pageUrl) {
     const entry = await getIndexEntry(env, id);
-    if (!entry || !entry.p) return text("not found", 404);
+    if (!entry || !entry.p) return reply(text("not found", 404));
     pageUrl = entry.p;
   }
   if (debug) notes.push(`saved=${Date.now() - tSaved}ms:${savedEmbed ? "e" : pageUrl ? "p" : "none"}`);
@@ -1520,9 +1524,9 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   const cached = mediaCache.get(mediaKey);
   if (cached && cached.expires > Date.now()) {
     const opened = await openMediaTries(cached, range);
+    if (debug) notes.push(`fast=${opened ? `${opened.opens}:${opened.openMs}ms` : "fail"}@${Date.now() - started}ms`);
     if (opened) {
       cached.expires = Date.now() + MEDIA_CACHE_MS;
-      if (debug) notes.push(`fast=${Date.now() - started}ms`);
       return answer(opened, makeReopen(cached, null, ""));
     }
     mediaCache.delete(mediaKey);
@@ -1539,7 +1543,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
       continue;
     }
     const variant = video.variants.find((v) => v.height === height);
-    if (!variant) return text("quality not available", 404);
+    if (!variant) return reply(text("quality not available", 404));
     if (variant.kind !== "tape" && variant.asnOk === false) {
       lastError = "stream unavailable";
       continue;
@@ -1588,6 +1592,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
         range
       );
     }
+    if (debug) notes.push(`open=${opened ? `${opened.opens}:${opened.openMs}ms` : "fail"}@${Date.now() - started}ms`);
 
     if (opened) {
       const media = {
@@ -1604,7 +1609,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     }
     lastError = "stream unavailable";
   }
-  return text(lastError, 502);
+  return reply(text(lastError, 502));
 }
 
 // ------------------------------------------------------------- data access
