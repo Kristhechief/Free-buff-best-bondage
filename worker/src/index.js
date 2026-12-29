@@ -40,8 +40,6 @@ const SEARCH_KEY_LEN = 2;
 const STREAM_CACHE_TTL_S = 12 * 3600;
 // In-memory caches inside one Worker isolate (per Cloudflare location).
 const VOE_CACHE_MS = 2 * 60 * 1000; // video id -> voe file list (IP-bound URLs)
-const EMBED_CACHE_MS = 60 * 60 * 1000; // video page -> player embed URL
-const VOE_MIRROR_MS = 10 * 60 * 1000; // voe embed code -> mirror domain
 const CACHE_MAX = 60;
 // How many fresh resolves one playback may try (see handlePlay).
 const PLAY_TRIES = 12;
@@ -156,8 +154,6 @@ const SEARCH_CATALOGS = [
 
 const dataCache = new Map();
 const voeCache = new Map(); // video id -> {expires, title, referer, variants: [{height, codec, url}]}
-const embedCache = new Map(); // video id -> {embedUrl, pageTitle, expires}
-const voeMirrorCache = new Map(); // voe embed code -> {origin, expires}
 
 export default {
   async fetch(request, env, ctx) {
@@ -684,8 +680,7 @@ async function followVoe(startUrl, startReferer) {
   return null;
 }
 
-// voe.sx redirects to a mirror domain that changes from time to time. Remember
-// the mirror of each embed code, so the next resolve needs only one request.
+// voe.sx redirects to a mirror domain that changes from time to time.
 async function fetchVoePage(embedUrl) {
   let parsed;
   try {
@@ -693,29 +688,7 @@ async function fetchVoePage(embedUrl) {
   } catch {
     return null;
   }
-  const codeMatch = parsed.pathname.match(/\/e\/([A-Za-z0-9_-]+)/);
-  const code = codeMatch ? codeMatch[1] : "";
-  if (code) {
-    const hit = voeMirrorCache.get(code);
-    if (hit && hit.expires > Date.now()) {
-      const page = await followVoe(`${hit.origin}/e/${code}`, `${SITE}/`);
-      if (page && extractVoePayload(page.html)) return page;
-      voeMirrorCache.delete(code);
-    }
-  }
-  const page = await followVoe(parsed.href, `${SITE}/`);
-  if (page && code) {
-    try {
-      const origin = new URL(page.url).origin;
-      if (origin.startsWith("https://")) {
-        if (voeMirrorCache.size >= CACHE_MAX) voeMirrorCache.delete(voeMirrorCache.keys().next().value);
-        voeMirrorCache.set(code, { origin, expires: Date.now() + VOE_MIRROR_MS });
-      }
-    } catch {
-      // ignore
-    }
-  }
-  return page;
+  return followVoe(parsed.href, `${SITE}/`);
 }
 
 // Read the highest quality from an HLS master playlist (small text file).
@@ -742,28 +715,20 @@ async function heightFromMaster(masterUrl, referer) {
 // Resolve one video: bestbondagevideos page -> voe page -> file list.
 // Returns {title, referer, variants: [{height, codec, url}]}.
 async function resolveVideo(id, entry) {
-  const now = Date.now();
-  let cached = embedCache.get(id);
-  if (!cached || cached.expires <= now) {
-    let pageResponse;
-    try {
-      pageResponse = await fetch(entry.p, {
-        headers: { ...PAGE_HEADERS, Referer: `${SITE}/` },
-        redirect: "follow",
-      });
-    } catch {
-      return null;
-    }
-    if (!pageResponse.ok) return null;
-    const pageHtml = await pageResponse.text();
-    const embedUrl = extractEmbedUrl(pageHtml);
-    if (!embedUrl) return null;
-    cached = { embedUrl, pageTitle: extractPageTitle(pageHtml), expires: now + EMBED_CACHE_MS };
-    if (embedCache.size >= CACHE_MAX) embedCache.delete(embedCache.keys().next().value);
-    embedCache.set(id, cached);
+  let pageResponse;
+  try {
+    pageResponse = await fetch(entry.p, {
+      headers: { ...PAGE_HEADERS, Referer: `${SITE}/` },
+      redirect: "follow",
+    });
+  } catch {
+    return null;
   }
-  const embedUrl = cached.embedUrl;
-  const pageTitle = cached.pageTitle;
+  if (!pageResponse.ok) return null;
+  const pageHtml = await pageResponse.text();
+  const embedUrl = extractEmbedUrl(pageHtml);
+  if (!embedUrl) return null;
+  const pageTitle = extractPageTitle(pageHtml);
 
   const voe = await fetchVoePage(embedUrl);
   if (!voe) return null;
