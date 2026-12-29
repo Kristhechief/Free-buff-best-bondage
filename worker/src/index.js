@@ -184,6 +184,20 @@ export default {
             const tok = (d.match(/[?&]i=([^&]+)/) || [])[1];
             const log = [];
             const t0 = Date.now();
+            if (url.searchParams.has("par")) {
+              const rs = await Promise.all(
+                Array.from({ length: media }, async () => {
+                  try {
+                    const r = await fetch(d, { headers: { "User-Agent": PAGE_UA, Referer: "https://brittanytotalunder.com/", Accept: "*/*", Range: "bytes=0-1500" } });
+                    await r.body?.cancel();
+                    return r.status;
+                  } catch {
+                    return "err";
+                  }
+                })
+              );
+              return json({ tok, par: rs });
+            }
             for (let i = 0; i < media; i++) {
               let st = "err";
               try {
