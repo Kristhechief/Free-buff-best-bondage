@@ -222,6 +222,9 @@ export default {
       if (segments[0] === "dbgsockloop") {
         return dbgSockLoop();
       }
+      if (segments[0] === "dbgcmp") {
+        return dbgCmp();
+      }
       if (segments[0] === "dbgloc") {
         const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
         if (!embed) return json({ e: "embed failed" });
@@ -1313,6 +1316,40 @@ async function socketFullHttp(target, headers, maxBytes = 400000) {
     body = merged;
   }
   return { statusLine, headers: headerMap, body };
+}
+
+async function dbgCmp() {
+  const out = {};
+  const newLoc = async () => {
+    const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
+    const r = await fetch(embed.link, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: embed.referer }, redirect: "manual" });
+    const loc = r.headers.get("location") || "";
+    try { await r.body?.cancel(); } catch {}
+    return { loc, referer: embed.referer };
+  };
+  const headers = (referer) => ({ "User-Agent": PAGE_UA, Accept: "*/*", Referer: referer, Range: "bytes=0-1023" });
+  try {
+    const a = await newLoc();
+    const ra = await fetch(a.loc, { headers: headers(a.referer) });
+    const ba = await ra.arrayBuffer();
+    out.fetch = `${ra.status}: ${new TextDecoder().decode(ba.slice(0, 120))}`;
+    const b = await newLoc();
+    const rb = await socketFullHttp(b.loc, headers(b.referer), 3000);
+    let tb = "";
+    for (let j = 0; j < Math.min(rb.body.length, 140); j++) tb += String.fromCharCode(rb.body[j]);
+    out.socket = `${rb.statusLine}: ${tb.replace(/\s+/g, " ")}`;
+    const c = await newLoc();
+    const rc = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
+    const rc2 = await fetch(rc.link, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: rc.referer }, redirect: "manual" });
+    const loc2 = rc2.headers.get("location") || "";
+    try { await rc2.body?.cancel(); } catch {}
+    const rd = await fetch(loc2, { headers: headers(rc.referer) });
+    const bd = await rd.arrayBuffer();
+    out.fetch2 = `${rd.status}: ${new TextDecoder().decode(bd.slice(0, 120))}`;
+  } catch (error) {
+    out.error = String((error && error.message) || error);
+  }
+  return json(out);
 }
 
 async function dbgSockLoop() {
