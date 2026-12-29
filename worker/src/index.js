@@ -208,8 +208,21 @@ export default {
       if (segments[0] === "dbgip") {
         return dbgIp();
       }
+      if (segments[0] === "dbgloc") {
+        const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
+        if (!embed) return json({ e: "embed failed" });
+        const r = await fetch(embed.link, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: embed.referer }, redirect: "manual" });
+        const loc = r.headers.get("location") || "";
+        try { await r.body?.cancel(); } catch {}
+        return json({ link: embed.link, loc });
+      }
       if (segments[0] === "dbgurl") {
-        const target = safeDecode(url.searchParams.get("u") || "");
+        let target = "";
+        try {
+          target = atob(url.searchParams.get("u") || "");
+        } catch {
+          target = "";
+        }
         try {
           const r = await fetch(target, {
             headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: "https://adblocktape.wiki/", Range: "bytes=0-1023" },
