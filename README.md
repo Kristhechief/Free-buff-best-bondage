@@ -95,6 +95,16 @@ element; the Worker reads that link (no JS execution), follows the 302 to the
 tapecontent CDN file and proxies the bytes through `/play/<id>/auto.mp4`. The
 stream list shows one entry: `Auto · H.264`.
 
+Playback limit: Streamtape locks the CDN file to the network that loaded the
+embed page. The Cloudflare Worker loads `adblocktape.wiki` (a Cloudflare zone)
+over its IPv6 address (Cloudflare AS132892), but reaches the tapecontent CDN
+(outside Cloudflare) over IPv4 (Cloudflare AS13335). The CDN answers those
+fetches with 403 (`This download link is not for you (132892,13335)`), and
+retries do not change this. So the stream entry appears, but `/play` returns
+502 for adblocktape titles. Playing these titles needs a relay outside
+Cloudflare (for example a MediaFlow Proxy server), because such a relay uses
+the same address for the embed, the `get_video` gate and the CDN file.
+
 ### Seeking
 
 The media address that worked for a request is kept in Worker memory for 5
