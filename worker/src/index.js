@@ -216,6 +216,9 @@ export default {
       if (segments[0] === "dbgraw") {
         return dbgRaw();
       }
+      if (segments[0] === "dbgnet") {
+        return dbgNet();
+      }
       if (segments[0] === "dbgloc") {
         const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
         if (!embed) return json({ e: "embed failed" });
@@ -1307,6 +1310,37 @@ async function socketFullHttp(target, headers, maxBytes = 400000) {
     body = merged;
   }
   return { statusLine, headers: headerMap, body };
+}
+
+async function dbgNet() {
+  const out = {};
+  const test = async (name, hostname, port, secure, reqHost) => {
+    try {
+      const socket = connect({ hostname, port }, { secureTransport: secure ? "on" : "off" });
+      await socket.opened;
+      if (reqHost) {
+        const writer = socket.writable.getWriter();
+        await writer.write(new TextEncoder().encode(`GET / HTTP/1.1\r\nHost: ${reqHost}\r\nConnection: close\r\n\r\n`));
+        const reader = socket.readable.getReader();
+        const first = await reader.read();
+        let text = "";
+        if (first.value) for (let i = 0; i < Math.min(first.value.length, 80); i++) text += String.fromCharCode(first.value[i]);
+        try { await reader.cancel(); } catch {}
+        out[name] = `connected: ${text.split("\r\n")[0]}`;
+      } else {
+        out[name] = "connected";
+      }
+      try { socket.close(); } catch {}
+    } catch (error) {
+      out[name] = `error: ${String((error && error.message) || error)}`;
+    }
+  };
+  await test("v6_ovh_plain", "2001:41d0:602:b39::", 443, false, null);
+  await test("v6_ovh_tls", "2001:41d0:602:b39::", 443, true, null);
+  await test("v6_google", "2001:4860:4860::8888", 443, false, null);
+  await test("ipv6google_host", "ipv6.google.com", 443, true, "ipv6.google.com");
+  await test("tape_host_tls", "908373049.tapecontent.net", 443, true, "908373049.tapecontent.net");
+  return json(out);
 }
 
 async function dbgRaw() {
