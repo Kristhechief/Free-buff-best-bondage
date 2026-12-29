@@ -191,7 +191,8 @@ export default {
               await r.body?.cancel();
             } catch {}
             log.push(`${tok}:${st}@${Date.now() - t0}ms`);
-            if (st === 200 || st === 206) return json({ ok: true, tries: i + 1, log, direct: d.slice(0, 60) });
+            if (st === 200 || st === 206) return json({ ok: true, tries: i + 1, log, direct: d });
+            if (i === tries - 1) return json({ ok: false, tries, log, direct: d });
           }
           return json({ ok: false, tries, log });
         }
