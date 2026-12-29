@@ -1003,7 +1003,8 @@ async function resolveVideo(id, entry, opts = {}) {
       wantHeight !== null
         ? wantHeight
         : await heightFromMaster(typeof config.source === "string" ? config.source : "", referer);
-    found.push({ height, codec: "H.264", url: direct, asnOk: linkAsnOk(direct) });
+    const directFixed = withCloudflareAsn(direct);
+    found.push({ height, codec: "H.264", url: directFixed, asnOk: linkAsnOk(directFixed) });
   }
   if (Array.isArray(config.fallback)) {
     for (const row of config.fallback) {
@@ -1012,11 +1013,12 @@ async function resolveVideo(id, entry, opts = {}) {
       if (typeof file !== "string" || !/^https?:\/\//i.test(file)) continue;
       if (row.type && !/mp4/i.test(String(row.type))) continue;
       const label = parseInt(String(row.label || "").replace(/\D+/g, ""), 10);
+      const fileFixed = withCloudflareAsn(file);
       found.push({
         height: Number.isFinite(label) && label > 0 ? label : 0,
         codec: "H.264",
-        url: file,
-        asnOk: linkAsnOk(file),
+        url: fileFixed,
+        asnOk: linkAsnOk(fileFixed),
       });
     }
   }
@@ -1159,14 +1161,25 @@ function sliceRangeResponse(upstream, rangeInfo, request) {
 }
 
 // voe puts the ASN of the calling IP in its file links. Its lookup marks some
-// Cloudflare addresses as ASN 1 (unknown); the CDN then sends response
-// headers but no bytes. A link is usable when it has no asn or Cloudflare's.
+// Cloudflare addresses as ASN 1 (unknown), and the CDN then refuses the file.
+// The Worker always leaves through Cloudflare's ASN, so rewrite the asn
+// parameter to Cloudflare's ASN. A link is usable when it has no asn.
 function linkAsnOk(url) {
   try {
     const asn = new URL(url).searchParams.get("asn");
     return !asn || asn === CLOUDFLARE_ASN;
   } catch {
     return false;
+  }
+}
+
+function withCloudflareAsn(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.searchParams.has("asn")) parsed.searchParams.set("asn", CLOUDFLARE_ASN);
+    return parsed.href;
+  } catch {
+    return url;
   }
 }
 
