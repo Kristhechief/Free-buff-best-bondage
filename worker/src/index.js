@@ -174,12 +174,26 @@ export default {
         const target = url.searchParams.get("u");
         const voeCode = url.searchParams.get("voe");
         if (voeCode) {
-          const ipA = await (await fetch("https://api.ipify.org/?format=json")).text();
-          const page = await fetchVoePage(`https://voe.sx/e/${voeCode}`);
-          const ipB = await (await fetch("https://api.ipify.org/?format=json")).text();
-          if (!page) return json({ error: "no page" });
-          const cfg = extractVoePayload(page.html);
-          return json({ page: page.url, source: cfg && cfg.source, direct: cfg && cfg.direct_access_url, hasCfg: !!cfg, ipA, ipB });
+          const tries = Number(url.searchParams.get("try") || 1);
+          const log = [];
+          const t0 = Date.now();
+          for (let i = 0; i < tries; i++) {
+            const page = await fetchVoePage(`https://voe.sx/e/${voeCode}`);
+            if (!page) { log.push("no-page"); continue; }
+            const cfg = extractVoePayload(page.html);
+            const d = cfg && cfg.direct_access_url;
+            if (!d) { log.push("no-cfg"); continue; }
+            const tok = (d.match(/[?&]i=([^&]+)/) || [])[1];
+            let st = "err";
+            try {
+              const r = await fetch(d, { headers: { "User-Agent": PAGE_UA, Referer: "https://brittanytotalunder.com/", Accept: "*/*", Range: "bytes=0-1500" } });
+              st = r.status;
+              await r.body?.cancel();
+            } catch {}
+            log.push(`${tok}:${st}@${Date.now() - t0}ms`);
+            if (st === 200 || st === 206) return json({ ok: true, tries: i + 1, log, direct: d.slice(0, 60) });
+          }
+          return json({ ok: false, tries, log });
         }
         if (!target) return text("no u");
         const times = Number(url.searchParams.get("n") || 1);
