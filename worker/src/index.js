@@ -1585,12 +1585,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   target.searchParams.set("r", String(hop + 1));
   return new Response(null, {
     status: 307,
-    headers: {
-      ...corsHeaders(),
-      location: target.toString(),
-      "cache-control": "no-store",
-      connection: "close",
-    },
+    headers: { ...corsHeaders(), location: target.toString(), "cache-control": "no-store" },
   });
 }
 
