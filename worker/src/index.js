@@ -219,6 +219,9 @@ export default {
       if (segments[0] === "dbgnet") {
         return dbgNet();
       }
+      if (segments[0] === "dbgsockloop") {
+        return dbgSockLoop();
+      }
       if (segments[0] === "dbgloc") {
         const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
         if (!embed) return json({ e: "embed failed" });
@@ -1310,6 +1313,27 @@ async function socketFullHttp(target, headers, maxBytes = 400000) {
     body = merged;
   }
   return { statusLine, headers: headerMap, body };
+}
+
+async function dbgSockLoop() {
+  const results = [];
+  for (let i = 0; i < 8; i++) {
+    try {
+      const embed = await fetchTapeEmbed("https://adblocktape.wiki/e/QreV402m4wi8ja", `${SITE}/`);
+      if (!embed) { results.push("embed fail"); continue; }
+      const r = await fetch(embed.link, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: embed.referer }, redirect: "manual" });
+      const loc = r.headers.get("location") || "";
+      try { await r.body?.cancel(); } catch {}
+      if (!loc) { results.push("no loc"); continue; }
+      const res = await socketFullHttp(loc, { "User-Agent": PAGE_UA, Accept: "*/*", Referer: embed.referer, Range: "bytes=0-1023" }, 3000);
+      let text = "";
+      for (let j = 0; j < Math.min(res.body.length, 140); j++) text += String.fromCharCode(res.body[j]);
+      results.push(`${res.statusLine} :: ${text.replace(/\s+/g, " ").slice(0, 110)}`);
+    } catch (error) {
+      results.push(`error: ${String((error && error.message) || error)}`);
+    }
+  }
+  return json(results);
 }
 
 async function dbgNet() {
