@@ -208,6 +208,18 @@ export default {
       if (segments[0] === "dbgip") {
         return dbgIp();
       }
+      if (segments[0] === "dbgurl") {
+        const target = safeDecode(url.searchParams.get("u") || "");
+        try {
+          const r = await fetch(target, {
+            headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: "https://adblocktape.wiki/", Range: "bytes=0-1023" },
+          });
+          const b = await r.arrayBuffer();
+          return json({ status: r.status, url: r.url.slice(0, 80), body: new TextDecoder().decode(b.slice(0, 200)) });
+        } catch (error) {
+          return json({ error: String(error) });
+        }
+      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
@@ -1212,7 +1224,17 @@ async function dbgIp() {
   };
   out.traceCF = await trace("https://www.cloudflare.com/cdn-cgi/trace");
   out.traceTape = await trace("https://adblocktape.wiki/cdn-cgi/trace");
-  out.traceV4 = await trace("https://ipv4.icanhazip.com");
+  const plain = async (url) => {
+    try {
+      const r = await fetch(url, { headers: { "User-Agent": PAGE_UA } });
+      return `${r.status}:${(await r.text()).trim().slice(0, 60)}`;
+    } catch (error) {
+      return String(error);
+    }
+  };
+  out.v4 = await plain("https://ipv4.icanhazip.com");
+  out.v6 = await plain("https://ipv6.icanhazip.com");
+  out.v4b = await plain("https://api.ipify.org");
   const ipOf = async (url) => {
     try {
       const r = await fetch(url, { headers: { ...PAGE_HEADERS, Referer: `${SITE}/` }, redirect: "follow" });
