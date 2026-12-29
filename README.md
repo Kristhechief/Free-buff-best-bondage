@@ -59,8 +59,8 @@ data/streams/bv/<bucket>.json   {items: {"bv-video-<n>": {t, x, v}}}  (stream ca
 - `/catalog/movie/<id>.json` serves a catalog (with `skip`, and `genre=<tag>`
   to serve a tag catalog).
 - `/meta/movie/<id>.json` returns title, poster, tags and the site link.
-- `/stream/movie/<id>.json` resolves the stream for one video and saves the
-  quality list to `data/streams/bv/`.
+- `/stream/movie/<id>.json` resolves the stream for one video (voe or
+  adblocktape.wiki) and saves the quality list to `data/streams/bv/`.
 - `/play/<id>/<height>p.mp4` (or `auto.mp4`) streams the video bytes.
 
 ### Streams: voe.sx
@@ -85,6 +85,23 @@ gives each new outbound connection its own IP, so the voe CDN often answers
 the file fetch with 403. The Worker resolves the page itself, proxies the video
 through `/play/...`, and tries up to 12 fresh resolves in the same request
 until the CDN accepts the file fetch.
+
+### Streams: adblocktape.wiki (Streamtape)
+
+Some video pages embed `https://adblocktape.wiki/e/<code>` instead of voe.
+This is a Streamtape clone with one MP4 file per video. The embed page sets its
+`get_video` link with a small string expression on the hidden `#botlink`
+element; the Worker reads that link (no JS execution), follows the 302 to the
+tapecontent CDN file and proxies the bytes through `/play/<id>/auto.mp4`. The
+stream list shows one entry: `Auto · H.264`.
+
+### Seeking
+
+The media address that worked for a request is kept in Worker memory for 5
+minutes. The next Range request (a seek) tries that address first, so it does
+not need a new page resolve. If a CDN ignores the Range header and answers 200
+with the whole file, the Worker skips the bytes before the requested position
+and returns a normal 206 window (`Content-Range`, `Content-Length`).
 
 ## Secrets (repository settings)
 

@@ -3,16 +3,22 @@
 // commits under data/. Streams are resolved live, for the clicked title only.
 //
 // bestbondagevideos.com is WordPress (WP-Script theme). A video page embeds
-// the player of voe.sx (https://voe.sx/e/<code>). voe.sx answers with a small
-// JS redirect page to a rotating domain; the final page holds an encoded JSON
-// payload (<script type="application/json">["..."]</script>). This Worker
-// decodes that payload (no JS execution), reads the direct MP4 address and
-// proxies the bytes for the player through `/play/...`.
+// either voe.sx (https://voe.sx/e/<code>) or adblocktape.wiki, a Streamtape
+// clone (https://adblocktape.wiki/e/<code>).
 //
-// The voe file address is tied to the IP address that loaded the page. The
-// Worker resolves the page itself for every playback. Cloudflare uses a
-// different outbound IP for each new connection, and the voe CDN accepts the
-// file only when it matches, so handlePlay tries fresh resolves until the CDN
+// voe.sx answers with a small JS redirect page to a rotating domain; the final
+// page holds an encoded JSON payload (<script type="application/json">["..."]
+// </script>). This Worker decodes that payload (no JS execution), reads the
+// direct MP4 address and proxies the bytes for the player through `/play/...`.
+//
+// The adblocktape.wiki embed page sets its get_video link through a small
+// string expression. This Worker reads that link (no JS execution), follows
+// the 302 to the tapecontent CDN file and proxies the bytes the same way.
+//
+// Both sites tie the file link to the IP address that loaded the embed page.
+// The Worker resolves the page itself for every playback. Cloudflare uses a
+// different outbound IP for each new connection, and the CDN accepts the file
+// only when it matches, so handlePlay tries fresh resolves until the CDN
 // accepts the file fetch.
 
 const SITE = "https://bestbondagevideos.com";
@@ -43,6 +49,10 @@ const VOE_CACHE_MS = 2 * 60 * 1000; // video id -> voe file list (IP-bound URLs)
 const CACHE_MAX = 60;
 // How many fresh resolves one playback may try (see handlePlay).
 const PLAY_TRIES = 12;
+// A media address that just worked stays valid for a short time. Trying it
+// first makes seeks and repeat Range requests fast.
+const MEDIA_CACHE_MS = 5 * 60 * 1000;
+const MEDIA_CACHE_MAX = 40;
 // Must stay the same as STOP_WORDS in scraper/scrape.py.
 const STOP_WORDS = new Set(
   (
@@ -154,6 +164,7 @@ const SEARCH_CATALOGS = [
 
 const dataCache = new Map();
 const voeCache = new Map(); // video id -> {expires, title, referer, variants: [{height, codec, url}]}
+const mediaCache = new Map(); // "<id>:<height>" -> {expires, url, referer, kind}
 
 export default {
   async fetch(request, env, ctx) {
@@ -282,7 +293,8 @@ async function handleCatalog(env, catalogId, extra) {
 
   const { skip, genre } = parseExtras(extra);
   let catalog = await getCatalog(env, catalogId);
-  if (genre) {
+  // Nuvio can send "All" / "All Genres" for the unfiltered list.
+  if (genre && !/^(all|all genres|home|default)$/i.test(genre)) {
     // A genre filter is a site tag: serve that tag's catalog instead.
     const catalogs = await getCatalogs(env);
     const wanted = genre.toLowerCase();
@@ -571,15 +583,36 @@ function decodeBase64Utf8(value) {
 
 // ------------------------------------------------------- stream resolution
 
+function hostOf(url) {
+  try {
+    return new URL(url, SITE).hostname.toLowerCase();
+  } catch {
+    return "";
+  }
+}
+
+// adblocktape.wiki is a Streamtape clone (same embed page and get_video link).
+function isTapeUrl(url) {
+  const host = hostOf(url);
+  return /^(?:[a-z0-9-]+\.)*(?:adblocktape\.wiki|streamtape\.[a-z]+)$/.test(host);
+}
+
+function isVoeUrl(url) {
+  const host = hostOf(url);
+  return host === "voe.sx" || host.endsWith(".voe.sx");
+}
+
 // Read the video page and find the embed URL of the player (iframe).
 function extractEmbedUrl(html) {
   const iframes = [...html.matchAll(/<iframe[^>]+src=["']([^"']+)["']/gi)].map((m) => decodeEntities(m[1]));
+  let fallback = "";
   for (const src of iframes) {
-    if (/\/e\//i.test(src) || /voe\.sx/i.test(src)) return src;
+    if (isTapeUrl(src) || isVoeUrl(src)) return src;
+    if (!fallback && /\/e\//i.test(src)) fallback = src;
   }
   // Some pages keep the embed in an anchor or data attribute.
-  const direct = html.match(/https?:\/\/voe\.sx\/e\/[A-Za-z0-9_-]+/i);
-  return direct ? direct[0] : "";
+  const direct = html.match(/https?:\/\/(?:voe\.sx|(?:[a-z0-9-]+\.)*(?:adblocktape\.wiki|streamtape\.[a-z]+))\/e\/[A-Za-z0-9_-]+/i);
+  return direct ? direct[0] : fallback;
 }
 
 function extractPageTitle(html) {
@@ -691,6 +724,157 @@ async function fetchVoePage(embedUrl) {
   return followVoe(parsed.href, `${SITE}/`);
 }
 
+// adblocktape.wiki answers 404 when the embed path ends with a slash.
+function normalizeTapeEmbedUrl(embedUrl) {
+  const parsed = new URL(embedUrl, SITE);
+  parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+  parsed.hash = "";
+  return parsed.href;
+}
+
+// Evaluate the simple JS string expressions the Streamtape embed uses to hide
+// its get_video link, for example:
+// '//adblocktape.wiki/get_video?id' + ('xyza=CODE&...').substring(4)
+function evalJsStringConcat(expression) {
+  let out = "";
+  for (const rawTerm of String(expression).split("+")) {
+    const term = rawTerm.trim();
+    const match = term.match(/^\(?\s*(["'])([\s\S]*?)\1\s*\)?((?:\.(?:substring|substr)\(\s*\d+\s*(?:,\s*\d+\s*)?\))*)$/);
+    if (!match) continue;
+    let value = match[2];
+    for (const call of match[3].matchAll(/\.(?:substring|substr)\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)/g)) {
+      const from = Number(call[1]);
+      value = call[2] !== undefined ? value.substring(from, Number(call[2])) : value.substring(from);
+    }
+    out += value;
+  }
+  return out;
+}
+
+// The Streamtape player sets the real video link on #botlink by script. The
+// static text in that element uses a different (decoy) token.
+function extractStreamtapeLink(html) {
+  let link = "";
+  const re = /getElementById\(\s*["']botlink["']\s*\)\.innerHTML\s*=\s*([^;]+);/g;
+  let match;
+  while ((match = re.exec(html))) {
+    const value = evalJsStringConcat(match[1]).trim();
+    if (value) link = value;
+  }
+  if (!link) {
+    const staticMatch = html.match(/id=["']botlink["'][^>]*>([^<]*)</i);
+    if (staticMatch) link = decodeEntities(staticMatch[1]).trim();
+  }
+  if (!link) return "";
+  if (link.startsWith("//")) link = "https:" + link;
+  else if (link.startsWith("/")) link = "https://adblocktape.wiki" + link;
+  if (!/^https?:\/\//i.test(link)) return "";
+  if (!/[?&]stream=1(?:&|$)/.test(link)) link += (link.includes("?") ? "&" : "?") + "stream=1";
+  return link;
+}
+
+// Load the Streamtape embed page and read its get_video link.
+async function fetchTapeEmbed(embedUrl, referer) {
+  let url;
+  try {
+    url = normalizeTapeEmbedUrl(embedUrl);
+  } catch {
+    return null;
+  }
+  let response;
+  try {
+    response = await fetch(url, {
+      headers: { ...PAGE_HEADERS, Referer: referer || `${SITE}/` },
+      redirect: "follow",
+    });
+  } catch {
+    return null;
+  }
+  if (!response.ok) return null;
+  const html = await response.text();
+  const link = extractStreamtapeLink(html);
+  if (!link) return null;
+  const finalUrl = response.url || url;
+  let embedReferer = `${SITE}/`;
+  try {
+    embedReferer = new URL(finalUrl).origin + "/";
+  } catch {
+    // keep site referer
+  }
+  return { html, url: finalUrl, link, referer: embedReferer };
+}
+
+// Turn a Streamtape get_video link into the media address: the link answers
+// 302 to the tapecontent CDN file. The Range header is sent to the file only.
+async function resolveTapeMedia(embedLink, embedReferer, range) {
+  const headers = {
+    "User-Agent": PAGE_UA,
+    Accept: "*/*",
+    Referer: embedReferer,
+  };
+  let redirect;
+  try {
+    redirect = await fetch(embedLink, { headers, redirect: "manual" });
+  } catch {
+    return null;
+  }
+  let mediaUrl = "";
+  if (redirect.status >= 300 && redirect.status < 400) {
+    const location = redirect.headers.get("location");
+    if (location) {
+      try {
+        mediaUrl = new URL(location, embedLink).href;
+      } catch {
+        mediaUrl = "";
+      }
+    }
+    try {
+      await redirect.body?.cancel();
+    } catch {
+      // ignore
+    }
+  } else if (redirect.ok) {
+    // The get_video link answered with the file itself.
+    return { upstream: redirect, url: embedLink, referer: embedReferer, kind: "tape" };
+  } else {
+    try {
+      await redirect.body?.cancel();
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+  if (!mediaUrl) return null;
+  return fetchMediaUrl({ url: mediaUrl, referer: embedReferer, kind: "tape" }, range);
+}
+
+// Fetch a direct media address. Returns the upstream response when the CDN
+// accepts it (200 or 206), otherwise null.
+async function fetchMediaUrl(media, range) {
+  const headers = {
+    "User-Agent": PAGE_UA,
+    Accept: "*/*",
+    Referer: media.referer || `${SITE}/`,
+  };
+  if (range) headers.Range = range;
+  let upstream = null;
+  try {
+    upstream = await fetch(media.url, { headers, redirect: "follow" });
+  } catch {
+    upstream = null;
+  }
+  if (!upstream) return null;
+  if (upstream.ok || upstream.status === 206) {
+    return { upstream, url: media.url, referer: media.referer, kind: media.kind || "voe" };
+  }
+  try {
+    await upstream.body?.cancel();
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 // Read the highest quality from an HLS master playlist (small text file).
 async function heightFromMaster(masterUrl, referer) {
   if (!masterUrl) return 0;
@@ -729,6 +913,24 @@ async function resolveVideo(id, entry) {
   const embedUrl = extractEmbedUrl(pageHtml);
   if (!embedUrl) return null;
   const pageTitle = extractPageTitle(pageHtml);
+
+  if (isTapeUrl(embedUrl)) {
+    // adblocktape.wiki (Streamtape): one MP4 file, no quality list.
+    const embed = await fetchTapeEmbed(embedUrl, entry.p);
+    if (!embed) return null;
+    let embedUrlNormalized;
+    try {
+      embedUrlNormalized = normalizeTapeEmbedUrl(embedUrl);
+    } catch {
+      return null;
+    }
+    return {
+      title: pageTitle || id,
+      referer: embed.referer,
+      embedUrl: embedUrlNormalized,
+      variants: [{ height: 0, codec: "H.264", url: embed.link, kind: "tape" }],
+    };
+  }
 
   const voe = await fetchVoePage(embedUrl);
   if (!voe) return null;
@@ -786,20 +988,140 @@ async function loadVideo(env, id, pageUrl, fresh = false) {
     video = null;
   }
   if (!video) return null;
+  for (const variant of video.variants) {
+    if (!variant.kind) variant.kind = "voe";
+  }
   const value = { ...video, expires: now + VOE_CACHE_MS };
   if (voeCache.size >= CACHE_MAX) voeCache.delete(voeCache.keys().next().value);
   voeCache.set(id, value);
   return value;
 }
 
-// Proxy one video request for the player. Resolves the video page, gets the
-// voe file address, and streams the answer (including Range requests) back.
+// Parse one Range request header. Returns null for headers this Worker does
+// not slice (suffix ranges, multiple ranges, bad syntax).
+function parseRangeHeader(value) {
+  if (!value) return null;
+  const match = String(value).trim().match(/^bytes=(\d*)-(\d*)$/i);
+  if (!match) return null;
+  if (match[1] === "" && match[2] === "") return null;
+  if (match[1] === "") return { suffix: Number(match[2]) };
+  const start = Number(match[1]);
+  const end = match[2] === "" ? null : Number(match[2]);
+  if (!Number.isFinite(start)) return null;
+  if (end !== null && (!Number.isFinite(end) || end < start)) return null;
+  return { start, end };
+}
+
+function passThroughResponse(upstream, request) {
+  const responseHeaders = new Headers({
+    ...corsHeaders(),
+    "content-type": upstream.headers.get("content-type") || "video/mp4",
+    "accept-ranges": upstream.headers.get("accept-ranges") || "bytes",
+    "cache-control": "no-store",
+  });
+  for (const name of ["content-length", "content-range"]) {
+    const value = upstream.headers.get(name);
+    if (value) responseHeaders.set(name, value);
+  }
+  if (request.method === "HEAD" || !upstream.body) {
+    try {
+      upstream.body?.cancel();
+    } catch {
+      // ignore
+    }
+    return new Response(null, { status: upstream.status, headers: responseHeaders });
+  }
+  return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
+}
+
+// Some CDNs ignore Range and answer 200 with the whole file. Seeking then has
+// to wait for the bytes before the target position. Skip those bytes here and
+// return a normal 206 answer with the requested byte window.
+function sliceRangeResponse(upstream, rangeInfo, request) {
+  if (!rangeInfo || rangeInfo.suffix !== undefined) return null;
+  const total = Number(upstream.headers.get("content-length"));
+  if (!Number.isFinite(total) || total <= 0) return null;
+  const start = rangeInfo.start;
+  if (!Number.isFinite(start) || start < 0) return null;
+  if (start >= total) {
+    try {
+      upstream.body?.cancel();
+    } catch {
+      // ignore
+    }
+    return new Response(null, {
+      status: 416,
+      headers: { ...corsHeaders(), "content-range": `bytes */${total}` },
+    });
+  }
+  const end = rangeInfo.end === null ? total - 1 : Math.min(rangeInfo.end, total - 1);
+  const length = end - start + 1;
+  const responseHeaders = new Headers({
+    ...corsHeaders(),
+    "content-type": upstream.headers.get("content-type") || "video/mp4",
+    "accept-ranges": "bytes",
+    "content-range": `bytes ${start}-${end}/${total}`,
+    "content-length": String(length),
+    "cache-control": "no-store",
+  });
+  if (request.method === "HEAD" || !upstream.body) {
+    try {
+      upstream.body?.cancel();
+    } catch {
+      // ignore
+    }
+    return new Response(null, { status: 206, headers: responseHeaders });
+  }
+  if (start === 0 && length >= total) {
+    return new Response(upstream.body, { status: 206, headers: responseHeaders });
+  }
+  let skip = start;
+  let remaining = length;
+  const source = upstream.body;
+  const transform = new TransformStream({
+    transform(chunk, controller) {
+      let data = chunk;
+      if (skip > 0) {
+        if (data.length <= skip) {
+          skip -= data.length;
+          return;
+        }
+        data = data.subarray(skip);
+        skip = 0;
+      }
+      if (remaining <= 0) return;
+      if (data.length > remaining) data = data.subarray(0, remaining);
+      remaining -= data.length;
+      if (data.length) controller.enqueue(data);
+      if (remaining <= 0) {
+        try {
+          controller.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    },
+    cancel() {
+      try {
+        source.cancel();
+      } catch {
+        // ignore
+      }
+    },
+  });
+  source.pipeTo(transform.writable).catch(() => {});
+  return new Response(transform.readable, { status: 206, headers: responseHeaders });
+}
+
+// Proxy one video request for the player (including Range requests).
 //
-// voe ties the file address to the IP that loaded the voe page. Cloudflare
-// gives each new outbound connection its own IP, so the voe CDN often answers
-// the file fetch with "403 Forbidden" even though the address is right. A new
-// page load is a new chance, and a wrong guess fails quickly. Keep resolving
-// and fetching until the CDN accepts the file fetch.
+// voe and adblocktape tie the file link to the IP that loaded the embed page.
+// Cloudflare gives each new outbound connection its own IP, so the CDN often
+// answers the file fetch with "403 Forbidden" even though the link is right. A
+// new page load is a new chance, and a wrong guess fails quickly. Keep
+// resolving and fetching until the CDN accepts the file fetch. A media address
+// that just worked is tried first, so seeks and follow-up Range requests do
+// not need a new resolve.
 async function handlePlay(env, id, qualityPart, request) {
   if (!ID_RE.test(id)) return text("bad id", 404);
   const qualityText = String(qualityPart).replace(/\.mp4$/i, "");
@@ -810,48 +1132,59 @@ async function handlePlay(env, id, qualityPart, request) {
   const entry = await getIndexEntry(env, id);
   if (!entry || !entry.p) return text("not found", 404);
   const range = request.headers.get("range");
+  const rangeInfo = parseRangeHeader(range);
+  const mediaKey = `${id}:${height}`;
   let lastError = "video page not available";
 
+  const answer = (opened) => {
+    if (range && opened.upstream.status === 200) {
+      const sliced = sliceRangeResponse(opened.upstream, rangeInfo, request);
+      if (sliced) return sliced;
+    }
+    return passThroughResponse(opened.upstream, request);
+  };
+
+  // Fast path: reuse the media address that worked for the last request.
+  const cached = mediaCache.get(mediaKey);
+  if (cached && cached.expires > Date.now()) {
+    const opened = await fetchMediaUrl(cached, range);
+    if (opened) {
+      cached.expires = Date.now() + MEDIA_CACHE_MS;
+      return answer(opened);
+    }
+    mediaCache.delete(mediaKey);
+  }
+
   for (let attempt = 0; attempt < PLAY_TRIES; attempt++) {
-    // Always resolve fresh: a saved file address belongs to the outbound IP
-    // of the request that resolved it.
+    // Resolve fresh: a saved file link belongs to the outbound IP of the
+    // request that loaded the page.
     const video = await loadVideo(env, id, entry.p, true);
     if (!video) continue;
     const variant = video.variants.find((v) => v.height === height);
     if (!variant) return text("quality not available", 404);
 
-    const headers = {
-      "User-Agent": PAGE_UA,
-      Accept: "*/*",
-      Referer: video.referer || `${SITE}/`,
-    };
-    if (range) headers.Range = range;
-    let upstream = null;
-    try {
-      upstream = await fetch(variant.url, { headers, redirect: "follow" });
-    } catch {
-      upstream = null;
+    let opened = null;
+    if (variant.kind === "tape") {
+      const embed = await fetchTapeEmbed(video.embedUrl, entry.p);
+      if (embed) {
+        opened = await resolveTapeMedia(embed.link, embed.referer, range);
+      }
+    } else {
+      opened = await fetchMediaUrl(
+        { url: variant.url, referer: video.referer || `${SITE}/`, kind: "voe" },
+        range
+      );
     }
-    if (upstream && (upstream.ok || upstream.status === 206)) {
-      const responseHeaders = new Headers({
-        ...corsHeaders(),
-        "content-type": upstream.headers.get("content-type") || "video/mp4",
-        "accept-ranges": upstream.headers.get("accept-ranges") || "bytes",
-        "cache-control": "no-store",
+
+    if (opened) {
+      if (mediaCache.size >= MEDIA_CACHE_MAX) mediaCache.delete(mediaCache.keys().next().value);
+      mediaCache.set(mediaKey, {
+        expires: Date.now() + MEDIA_CACHE_MS,
+        url: opened.url,
+        referer: opened.referer,
+        kind: opened.kind,
       });
-      for (const name of ["content-length", "content-range"]) {
-        const value = upstream.headers.get(name);
-        if (value) responseHeaders.set(name, value);
-      }
-      const body = request.method === "HEAD" ? null : upstream.body;
-      return new Response(body, { status: upstream.status, headers: responseHeaders });
-    }
-    if (upstream) {
-      try {
-        await upstream.body?.cancel();
-      } catch {
-        // ignore
-      }
+      return answer(opened);
     }
     lastError = "stream unavailable";
   }
