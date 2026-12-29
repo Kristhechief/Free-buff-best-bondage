@@ -51,7 +51,7 @@ const CACHE_MAX = 60;
 // request (a new request gets a new chance at a good Cloudflare egress IP).
 const PLAY_ROUNDS = 2;
 // Max redirects for one player request.
-const PLAY_MAX_REDIRECTS = 8;
+const PLAY_MAX_REDIRECTS = 5;
 // A media address that just worked stays valid for a short time. Trying it
 // first makes seeks and repeat Range requests fast.
 const MEDIA_CACHE_MS = 5 * 60 * 1000;
