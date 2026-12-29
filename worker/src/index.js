@@ -48,7 +48,7 @@ const STREAM_CACHE_TTL_S = 12 * 3600;
 const VOE_CACHE_MS = 2 * 60 * 1000; // video id -> voe file list (IP-bound URLs)
 const CACHE_MAX = 60;
 // How many fresh resolves one playback may try (see handlePlay).
-const PLAY_TRIES = 12;
+const PLAY_TRIES = 6;
 // A media address that just worked stays valid for a short time. Trying it
 // first makes seeks and repeat Range requests fast.
 const MEDIA_CACHE_MS = 5 * 60 * 1000;
@@ -58,8 +58,17 @@ const MEDIA_CACHE_MAX = 40;
 const PLAY_STALL_MS = 4000;
 // Max reconnects for one playback response.
 const PLAY_RECONNECTS = 6;
-// Tries for one media address before a full fresh resolve.
-const MEDIA_FETCH_TRIES = 2;
+// A media fetch must send its first byte within this time. A CDN answer
+// tied to another outbound IP sends headers, then no bytes.
+const PLAY_GATE_MS = 2500;
+// Cloudflare's ASN. voe puts the ASN of the calling IP in its file links, and
+// its database maps some Cloudflare IPs to ASN 1 (unknown). Those links get
+// headers but no bytes from the CDN.
+const CLOUDFLARE_ASN = "13335";
+// Fresh resolves started in parallel to get a usable file link.
+const RESOLVE_RACES = 3;
+// Gated tries for one media address before a full fresh resolve.
+const PLAY_OPEN_TRIES = 3;
 // In-flight fresh resolves, so parallel Range requests share one resolve.
 const resolveLocks = new Map();
 // Must stay the same as STOP_WORDS in scraper/scrape.py.
@@ -991,7 +1000,7 @@ async function resolveVideo(id, entry, opts = {}) {
       wantHeight !== null
         ? wantHeight
         : await heightFromMaster(typeof config.source === "string" ? config.source : "", referer);
-    found.push({ height, codec: "H.264", url: direct });
+    found.push({ height, codec: "H.264", url: direct, asnOk: linkAsnOk(direct) });
   }
   if (Array.isArray(config.fallback)) {
     for (const row of config.fallback) {
@@ -1000,13 +1009,20 @@ async function resolveVideo(id, entry, opts = {}) {
       if (typeof file !== "string" || !/^https?:\/\//i.test(file)) continue;
       if (row.type && !/mp4/i.test(String(row.type))) continue;
       const label = parseInt(String(row.label || "").replace(/\D+/g, ""), 10);
-      found.push({ height: Number.isFinite(label) && label > 0 ? label : 0, codec: "H.264", url: file });
+      found.push({
+        height: Number.isFinite(label) && label > 0 ? label : 0,
+        codec: "H.264",
+        url: file,
+        asnOk: linkAsnOk(file),
+      });
     }
   }
 
   const byHeight = new Map();
   for (const variant of found) {
-    if (byHeight.has(variant.height)) continue;
+    const prev = byHeight.get(variant.height);
+    // Keep the first entry, unless a later one has a usable ASN.
+    if (prev && !(variant.asnOk && prev.asnOk === false)) continue;
     byHeight.set(variant.height, variant);
   }
   const variants = [...byHeight.values()].sort((a, b) => b.height - a.height);
@@ -1058,28 +1074,6 @@ function parseRangeHeader(value) {
   if (!Number.isFinite(start)) return null;
   if (end !== null && (!Number.isFinite(end) || end < start)) return null;
   return { start, end };
-}
-
-function passThroughResponse(upstream, request) {
-  const responseHeaders = new Headers({
-    ...corsHeaders(),
-    "content-type": upstream.headers.get("content-type") || "video/mp4",
-    "accept-ranges": upstream.headers.get("accept-ranges") || "bytes",
-    "cache-control": "no-store",
-  });
-  for (const name of ["content-length", "content-range"]) {
-    const value = upstream.headers.get(name);
-    if (value) responseHeaders.set(name, value);
-  }
-  if (request.method === "HEAD" || !upstream.body) {
-    try {
-      upstream.body?.cancel();
-    } catch {
-      // ignore
-    }
-    return new Response(null, { status: upstream.status, headers: responseHeaders });
-  }
-  return new Response(upstream.body, { status: upstream.status, headers: responseHeaders });
 }
 
 // Some CDNs ignore Range and answer 200 with the whole file. Seeking then has
@@ -1161,12 +1155,41 @@ function sliceRangeResponse(upstream, rangeInfo, request) {
   return new Response(transform.readable, { status: 206, headers: responseHeaders });
 }
 
-// Share one fresh resolve between parallel Range requests of the same video.
+// voe puts the ASN of the calling IP in its file links. Its lookup marks some
+// Cloudflare addresses as ASN 1 (unknown); the CDN then sends response
+// headers but no bytes. A link is usable when it has no asn or Cloudflare's.
+function linkAsnOk(url) {
+  try {
+    const asn = new URL(url).searchParams.get("asn");
+    return !asn || asn === CLOUDFLARE_ASN;
+  } catch {
+    return false;
+  }
+}
+
+// Resolve the video with several fresh resolves in parallel and return the
+// first video whose link for `height` is usable. Parallel Range requests of
+// the same video share the same race.
 function resolveForPlay(env, id, pageUrl, embedUrl, height) {
   const key = `${id}:${height}:${embedUrl ? "e" : "p"}`;
   const active = resolveLocks.get(key);
   if (active) return active;
-  const task = loadVideo(env, id, pageUrl, true, { embedUrl, wantHeight: height }).finally(() => {
+  const usable = (video) => {
+    const variant = video && video.variants && video.variants.find((v) => v.height === height);
+    if (!variant) return false;
+    return variant.kind === "tape" || variant.asnOk !== false;
+  };
+  const task = new Promise((resolve) => {
+    let left = RESOLVE_RACES;
+    const done = (video) => {
+      left--;
+      if (video && usable(video)) resolve(video);
+      else if (left <= 0) resolve(null);
+    };
+    for (let i = 0; i < RESOLVE_RACES; i++) {
+      loadVideo(env, id, pageUrl, true, { embedUrl, wantHeight: height }).then(done, () => done(null));
+    }
+  }).finally(() => {
     if (resolveLocks.get(key) === task) resolveLocks.delete(key);
   });
   resolveLocks.set(key, task);
@@ -1199,56 +1222,123 @@ function readChunk(reader, ms) {
   ]).finally(() => clearTimeout(timer));
 }
 
-// Fetch the byte window [from, to] again after an upstream connection fails or
-// stalls. Returns the upstream response, or null.
-function makeReopen(media, relay, embedUrl) {
-  return async (from, to) => {
-    const range = `bytes=${from}-${to}`;
+// Wrap the first chunk and the reader for the rest in one stream body.
+function bodyFromFirst(first, reader) {
+  let sent = false;
+  return new ReadableStream({
+    pull(controller) {
+      if (!sent) {
+        sent = true;
+        if (first && first.length) controller.enqueue(first);
+        return;
+      }
+      return reader.read().then(
+        (result) => {
+          if (result.done) controller.close();
+          else controller.enqueue(result.value);
+        },
+        (error) => controller.error(error)
+      );
+    },
+    cancel() {
+      try {
+        reader.cancel();
+      } catch {
+        // ignore
+      }
+    },
+  });
+}
+
+// Wait for the first byte of a media response. A CDN answer tied to another
+// outbound IP sends headers, then no bytes; treat that as a failed try.
+// Returns opened with {win, reader, first}, opened as-is when there is nothing
+// to gate (no body, or a 200 answer to a Range request), or null.
+async function openGated(opened, range, gateMs = PLAY_GATE_MS) {
+  if (!opened) return null;
+  const upstream = opened.upstream;
+  const body = upstream.body;
+  if (!body) return opened;
+  if (range && upstream.status === 200) return opened;
+  const win = windowFromResponse(upstream);
+  if (!win) return opened;
+  const reader = body.getReader();
+  let first = null;
+  try {
+    first = await readChunk(reader, gateMs);
+  } catch {
+    first = null;
+  }
+  if (first === READ_TIMEOUT || first === null) {
+    try {
+      await reader.cancel();
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+  return { ...opened, win, reader, first };
+}
+
+// Open one media URL with several gated tries. Each fetch is a new outbound
+// connection, so a link tied to another IP can still work on the next try.
+async function openMediaTries(media, range) {
+  const started = Date.now();
+  for (let t = 0; t < PLAY_OPEN_TRIES; t++) {
     let opened = null;
     try {
-      opened = relay ? await fetchRelayTape(relay, embedUrl, range) : await fetchMediaUrl(media, range);
+      opened = await fetchMediaUrl(media, range);
     } catch {
       opened = null;
     }
-    if (!opened || !opened.upstream.body) {
-      try {
-        await opened?.upstream?.body?.cancel();
-      } catch {
-        // ignore
-      }
-      return null;
+    const gated = await openGated(opened, range);
+    if (gated) {
+      gated.openMs = Date.now() - started;
+      gated.opens = t + 1;
+      return gated;
     }
-    // A full-file answer cannot fill a later window without skipping bytes.
-    if (opened.upstream.status === 200 && from > 0) {
+  }
+  return null;
+}
+
+// Fetch the byte window [from, to] again after an upstream connection fails or
+// stalls. Returns a stream of the remaining bytes, or null.
+function makeReopen(media, relay, embedUrl) {
+  return async (from, to) => {
+    const range = `bytes=${from}-${to}`;
+    for (let t = 0; t < PLAY_OPEN_TRIES; t++) {
+      let opened = null;
       try {
-        await opened.upstream.body.cancel();
+        opened = relay ? await fetchRelayTape(relay, embedUrl, range) : await fetchMediaUrl(media, range);
       } catch {
-        // ignore
+        opened = null;
       }
-      return null;
+      if (!opened) continue;
+      // A full-file answer cannot fill a later window without skipping bytes.
+      if (opened.upstream.status === 200) {
+        try {
+          await opened.upstream.body?.cancel();
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      const gated = await openGated(opened, range);
+      if (!gated || !gated.reader) continue;
+      return bodyFromFirst(gated.first, gated.reader);
     }
-    return opened.upstream;
+    return null;
   };
 }
 
-// Relay an upstream media body to the player. When the CDN connection sends
-// nothing for PLAY_STALL_MS, open a new fetch for the bytes that are still
-// missing and continue. The player sees one normal response.
-function retryStreamResponse(upstream, win, reopen) {
-  const responseHeaders = new Headers({
-    ...corsHeaders(),
-    "content-type": upstream.headers.get("content-type") || "video/mp4",
-    "accept-ranges": "bytes",
-    "cache-control": "no-store",
-  });
-  for (const name of ["content-length", "content-range"]) {
-    const value = upstream.headers.get(name);
-    if (value) responseHeaders.set(name, value);
-  }
+// Relay a media body to the player. When the stream sends nothing for
+// PLAY_STALL_MS, open a new fetch for the bytes that are still missing and
+// continue. The player sees one normal response.
+function retryStreamResponse(status, responseHeaders, firstBody, win, reopen) {
   const state = { canceled: false, reader: null };
   const body = new ReadableStream({
     start(controller) {
-      pumpWithRetry(controller, upstream, win, reopen, state).catch(() => {
+      pumpWithRetry(controller, firstBody, win, reopen, state).catch(() => {
         try {
           controller.error(new Error("stream interrupted"));
         } catch {
@@ -1265,16 +1355,16 @@ function retryStreamResponse(upstream, win, reopen) {
       }
     },
   });
-  return new Response(body, { status: upstream.status, headers: responseHeaders });
+  return new Response(body, { status, headers: responseHeaders });
 }
 
-async function pumpWithRetry(controller, first, win, reopen, state) {
+async function pumpWithRetry(controller, firstBody, win, reopen, state) {
   let next = win.start;
-  let current = first;
+  let currentBody = firstBody;
   let reconnects = 0;
   while (next <= win.end) {
     if (state.canceled) return;
-    const reader = current.body.getReader();
+    const reader = currentBody.getReader();
     state.reader = reader;
     try {
       while (next <= win.end) {
@@ -1314,8 +1404,8 @@ async function pumpWithRetry(controller, first, win, reopen, state) {
     } catch {
       reopened = null;
     }
-    if (reopened && reopened.body) {
-      current = reopened;
+    if (reopened) {
+      currentBody = reopened;
     } else {
       // Short pause, then try the reconnect again.
       await new Promise((resolve) => setTimeout(resolve, 250));
@@ -1335,7 +1425,7 @@ function debugMedia(opened) {
   try {
     const u = new URL(opened.url);
     const q = u.searchParams;
-    return `${u.hostname} i=${q.get("i")} asn=${q.get("asn")} sp=${q.get("sp")} f=${q.get("f")} up=${opened.upstream.status}`;
+    return `${u.hostname} i=${q.get("i")} asn=${q.get("asn")} sp=${q.get("sp")} f=${q.get("f")} up=${opened.upstream.status} open=${opened.opens || 0}:${opened.openMs ?? 0}ms`;
   } catch {
     return `up=${opened.upstream.status}`;
   }
@@ -1343,15 +1433,35 @@ function debugMedia(opened) {
 
 // Answer one upstream media response in the right form for the player.
 function answerMedia(opened, reopen, request, range, rangeInfo) {
-  if (range && opened.upstream.status === 200) {
-    const sliced = sliceRangeResponse(opened.upstream, rangeInfo, request);
+  const upstream = opened.upstream;
+  if (range && upstream.status === 200) {
+    const sliced = sliceRangeResponse(upstream, rangeInfo, request);
     if (sliced) return sliced;
   }
-  const win = windowFromResponse(opened.upstream);
-  if (request.method !== "HEAD" && win && reopen) {
-    return retryStreamResponse(opened.upstream, win, reopen);
+  const responseHeaders = new Headers({
+    ...corsHeaders(),
+    "content-type": upstream.headers.get("content-type") || "video/mp4",
+    "accept-ranges": upstream.headers.get("accept-ranges") || "bytes",
+    "cache-control": "no-store",
+  });
+  for (const name of ["content-length", "content-range"]) {
+    const value = upstream.headers.get(name);
+    if (value) responseHeaders.set(name, value);
   }
-  return passThroughResponse(opened.upstream, request);
+  const body = opened.reader ? bodyFromFirst(opened.first, opened.reader) : upstream.body;
+  if (request.method === "HEAD" || !body) {
+    try {
+      body?.cancel();
+    } catch {
+      // ignore
+    }
+    return new Response(null, { status: upstream.status, headers: responseHeaders });
+  }
+  const win = opened.win || windowFromResponse(upstream);
+  if (win && reopen) {
+    return retryStreamResponse(upstream.status, responseHeaders, body, win, reopen);
+  }
+  return new Response(body, { status: upstream.status, headers: responseHeaders });
 }
 
 // Proxy one video request for the player (including Range requests).
@@ -1383,11 +1493,9 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   const notes = [];
   const started = Date.now();
   const answer = (opened, reopen) => {
-    if (debug) {
-      notes.push(`ans:${debugMedia(opened)}`);
-    }
     const res = answerMedia(opened, reopen, request, range, rangeInfo);
     if (debug) {
+      notes.push(`ans:${debugMedia(opened)}`);
       notes.push(`mode:${opened.upstream.status === 200 && range ? "slice" : "stream"}`);
       try {
         res.headers.set("x-play-debug", notes.join(" | "));
@@ -1411,14 +1519,11 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   // Fast path: reuse the media address that worked for the last request.
   const cached = mediaCache.get(mediaKey);
   if (cached && cached.expires > Date.now()) {
-    let opened = null;
-    for (let t = 0; t < MEDIA_FETCH_TRIES && !opened; t++) {
-      opened = await fetchMediaUrl(cached, range);
-    }
+    const opened = await openMediaTries(cached, range);
     if (opened) {
       cached.expires = Date.now() + MEDIA_CACHE_MS;
       if (debug) notes.push(`fast=${Date.now() - started}ms`);
-      return answer(opened, makeReopen(cached, null, ""), request, range, rangeInfo);
+      return answer(opened, makeReopen(cached, null, ""));
     }
     mediaCache.delete(mediaKey);
   }
@@ -1429,9 +1534,16 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     const tResolve = Date.now();
     const video = await resolveForPlay(env, id, pageUrl, savedEmbed, height);
     if (debug) notes.push(`resolve=${Date.now() - tResolve}ms try=${attempt}`);
-    if (!video) continue;
+    if (!video) {
+      lastError = "stream unavailable";
+      continue;
+    }
     const variant = video.variants.find((v) => v.height === height);
     if (!variant) return text("quality not available", 404);
+    if (variant.kind !== "tape" && variant.asnOk === false) {
+      lastError = "stream unavailable";
+      continue;
+    }
 
     // Older cache entries have no embed URL. Save it for the next playback.
     if (ctx && typeof ctx.waitUntil === "function" && saved && !savedEmbed && video.embedUrl) {
@@ -1458,8 +1570,8 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
         // The relay loads the embed and the file from one fixed IP, which
         // Streamtape requires. It caches the file address for fast seeks, so
         // do not put its answer in the Worker media cache.
-        opened = await fetchRelayTape(relay, video.embedUrl, range);
-        if (opened) return answer(opened, makeReopen(null, relay, video.embedUrl), request, range, rangeInfo);
+        opened = await openGated(await fetchRelayTape(relay, video.embedUrl, range), range);
+        if (opened) return answer(opened, makeReopen(null, relay, video.embedUrl));
         lastError = "adblocktape relay unavailable";
         continue;
       }
@@ -1468,15 +1580,13 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
       // tapecontent CDN over IPv4 (AS13335), so the CDN refuses the file fetch.
       const embed = await fetchTapeEmbed(video.embedUrl, pageUrl || `${SITE}/`);
       if (embed) {
-        opened = await resolveTapeMedia(embed.link, embed.referer, range);
+        opened = await openGated(await resolveTapeMedia(embed.link, embed.referer, range), range);
       }
     } else {
-      for (let t = 0; t < MEDIA_FETCH_TRIES && !opened; t++) {
-        opened = await fetchMediaUrl(
-          { url: variant.url, referer: video.referer || `${SITE}/`, kind: "voe" },
-          range
-        );
-      }
+      opened = await openMediaTries(
+        { url: variant.url, referer: video.referer || `${SITE}/`, kind: "voe" },
+        range
+      );
     }
 
     if (opened) {
@@ -1490,7 +1600,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
       if (mediaCache.size >= MEDIA_CACHE_MAX) mediaCache.delete(mediaCache.keys().next().value);
       mediaCache.set(mediaKey, media);
       if (debug) notes.push(`fresh=${Date.now() - started}ms`);
-      return answer(opened, makeReopen(media, null, ""), request, range, rangeInfo);
+      return answer(opened, makeReopen(media, null, ""));
     }
     lastError = "stream unavailable";
   }
