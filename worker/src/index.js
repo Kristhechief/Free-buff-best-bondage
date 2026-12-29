@@ -48,14 +48,20 @@ const STREAM_CACHE_TTL_S = 12 * 3600;
 const VOE_CACHE_MS = 2 * 60 * 1000; // video id -> voe file list (IP-bound URLs)
 const CACHE_MAX = 60;
 // Resolve -> open rounds per playback request before a redirect to a new
-// request (a new request gets a new chance at a good Cloudflare egress IP).
-const PLAY_ROUNDS = 2;
-// Max redirects for one player request.
-const PLAY_MAX_REDIRECTS = 5;
+// request. All fetches of one request leave through the same outbound
+// connection, so a second round in the same request adds nothing.
+const PLAY_ROUNDS = 1;
+// Max redirects for one player request. Each redirect is a new client request
+// with a new outbound connection, and voe's CDN accepts only some of them.
+const PLAY_MAX_REDIRECTS = 8;
 // A media address that just worked stays valid for a short time. Trying it
-// first makes seeks and repeat Range requests fast.
-const MEDIA_CACHE_MS = 5 * 60 * 1000;
+// first makes seeks and repeat Range requests fast: a seek needs no page load
+// and no resolve, only a new media fetch.
+const MEDIA_CACHE_MS = 10 * 60 * 1000;
 const MEDIA_CACHE_MAX = 40;
+// First hops that try the saved media address before a fresh resolve replaces
+// it. The address may be stale, or the outbound connection may be refused.
+const PLAY_MEDIA_HOPS = 6;
 // A CDN connection sometimes sends response headers, then stops sending
 // bytes. Reconnect for the rest of the byte window after this idle time.
 const PLAY_STALL_MS = 4000;
@@ -63,15 +69,18 @@ const PLAY_STALL_MS = 4000;
 const PLAY_RECONNECTS = 6;
 // A media fetch must send its first byte within this time. A CDN answer
 // tied to another outbound IP sends headers, then no bytes.
-const PLAY_GATE_MS = 2500;
+const PLAY_GATE_MS = 1800;
 // Cloudflare's ASN. voe puts the ASN of the calling IP in its file links, and
 // its database maps some Cloudflare IPs to ASN 1 (unknown). Those links get
 // headers but no bytes from the CDN.
 const CLOUDFLARE_ASN = "13335";
-// Fresh resolves started in parallel to get a usable file link.
-const RESOLVE_RACES = 3;
-// Gated tries for one media address before a full fresh resolve.
-const PLAY_OPEN_TRIES = 3;
+// Fresh resolves started in parallel to get a usable file link. One is enough:
+// every fetch of a request leaves through the same outbound connection, so
+// parallel resolves all see the same ASN.
+const RESOLVE_RACES = 1;
+// Gated tries for one media address. One is enough: a refused link answers
+// "403" at once, and a retry on the same connection gets the same answer.
+const PLAY_OPEN_TRIES = 1;
 // In-flight fresh resolves, so parallel Range requests share one resolve.
 const resolveLocks = new Map();
 // Must stay the same as STOP_WORDS in scraper/scrape.py.
@@ -220,8 +229,15 @@ export default {
       if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
         return handleStream(env, stripJson(segments[2]), url.origin, ctx);
       }
-      if (segments[0] === "dbgplay" && segments[1]) {
-        return handleDebug(env, stripJson(segments[1]), segments[2] || "720");
+      if (segments[0] === "probe-cache") {
+        try {
+          const key = new Request("https://bb-media-cache.internal/probe");
+          await caches.default.put(key, new Response("ok", { headers: { "cache-control": "max-age=60" } }));
+          const got = await caches.default.match(key);
+          return text(got ? `hit:${await got.text()}` : "miss");
+        } catch (error) {
+          return text(`err:${String((error && error.message) || error)}`);
+        }
       }
       if (segments[0] === "play" && segments[1]) {
         return handlePlay(env, stripJson(segments[1]), segments[2] || "", request, ctx);
@@ -1461,139 +1477,84 @@ function answerMedia(opened, reopen, request, range, rangeInfo) {
   return new Response(body, { status: upstream.status, headers: responseHeaders });
 }
 
-// Temporary diagnostics for playback tuning. Remove after tuning.
-async function handleDebug(env, id, heightPart) {
-  const height = Number(String(heightPart).replace(/p$/i, "")) || 720;
-  const saved = await getStreamCache(env, id);
-  const embed = saved && typeof saved.e === "string" ? saved.e : "";
-  const pageUrl = saved && typeof saved.p === "string" ? saved.p : "";
-  const rounds = [];
-  let good = null;
-  for (let i = 0; i < 4; i++) {
-    const t0 = Date.now();
-    let video = null;
-    try {
-      video = await loadVideo(env, id, pageUrl, true, { embedUrl: embed, wantHeight: height });
-    } catch {
-      video = null;
-    }
-    const variant = video && video.variants && video.variants.find((v) => v.height === height);
-    const row = { ms: Date.now() - t0 };
-    if (variant) {
-      try {
-        const u = new URL(variant.url);
-        row.asn = u.searchParams.get("asn");
-        row.i = u.searchParams.get("i");
-      } catch {
-        // ignore
-      }
-      row.ok = variant.asnOk !== false;
-      if (row.ok && !good) good = { url: variant.url, referer: video.referer };
-    }
-    rounds.push(row);
+// Media address cache shared by all isolates in one Cloudflare location (the
+// Cache API). A seek can then skip the page load and the resolve. Without the
+// Cache API every helper here is a no-op and the isolate memory alone is used.
+function coloMediaKey(id, height) {
+  return new Request(`https://bb-media-cache.internal/${encodeURIComponent(id)}/${height}`);
+}
+
+async function getColoMedia(id, height) {
+  try {
+    if (typeof caches === "undefined" || !caches.default) return null;
+    const hit = await caches.default.match(coloMediaKey(id, height));
+    if (!hit) return null;
+    const data = await hit.json();
+    if (!data || typeof data.url !== "string") return null;
+    const expires = Number(data.expires);
+    if (!(expires > Date.now())) return null;
+    return {
+      url: data.url,
+      referer: data.referer || `${SITE}/`,
+      kind: data.kind || "voe",
+      expires,
+      embedUrl: data.embedUrl || "",
+    };
+  } catch {
+    return null;
   }
-  const fetches = [];
-  if (good && heightPart.endsWith("p")) {
-    // Parallel mode: fire 8 fetches at the same time (each needs its own
-    // outbound connection), 3 batches.
-    for (let b = 0; b < 3; b++) {
-      const t0 = Date.now();
-      const batch = await Promise.all(
-        Array.from({ length: 8 }, () => (async () => {
-          let status = 0;
-          let firstMs = -1;
-          let bytes = 0;
-          const ac = new AbortController();
-          const hard = setTimeout(() => ac.abort(), 3500);
-          try {
-            const r = await fetch(good.url, {
-              headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: good.referer, Range: "bytes=0-1023" },
-              signal: ac.signal,
-            });
-            status = r.status;
-            if (r.body && r.status === 206) {
-              const rd = r.body.getReader();
-              const c = await rd.read();
-              if (c && c.value) {
-                bytes = c.value.length;
-                firstMs = Date.now() - t0;
-              }
-              try {
-                await rd.cancel();
-              } catch {
-                // ignore
-              }
-            } else {
-              try {
-                await r.body?.cancel();
-              } catch {
-                // ignore
-              }
-            }
-          } catch {
-            status = -1;
-          } finally {
-            clearTimeout(hard);
-          }
-          return { status, firstMs, bytes };
-        })())
-      );
-      fetches.push({ batch: b, ms: Date.now() - t0, results: batch });
-    }
-  } else if (good) {
-    for (let i = 0; i < 8; i++) {
-      const t0 = Date.now();
-      let status = 0;
-      let headMs = -1;
-      let firstMs = -1;
-      let bytes = 0;
-      const ac = new AbortController();
-      const hard = setTimeout(() => ac.abort(), 4000);
-      try {
-        const r = await fetch(good.url, {
-          headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: good.referer, Range: "bytes=0-1023" },
-          signal: ac.signal,
-        });
-        headMs = Date.now() - t0;
-        status = r.status;
-        if (r.body) {
-          const rd = r.body.getReader();
-          let timer;
-          const timeout = new Promise((res) => {
-            timer = setTimeout(() => res("TO"), 2000);
-          });
-          const c = await Promise.race([rd.read(), timeout]);
-          clearTimeout(timer);
-          if (c !== "TO" && c && c.value) {
-            bytes = c.value.length;
-            firstMs = Date.now() - t0;
-          }
-          try {
-            await rd.cancel();
-          } catch {
-            // ignore
-          }
-        }
-      } catch {
-        status = -1;
-      } finally {
-        clearTimeout(hard);
-      }
-      fetches.push({ headMs, status, firstMs, bytes });
-    }
-  }
-  return json({ id, height, embed: !!embed, rounds, good: !!good, fetches });
+}
+
+function rememberMedia(mediaKey, media) {
+  if (mediaCache.size >= MEDIA_CACHE_MAX) mediaCache.delete(mediaCache.keys().next().value);
+  mediaCache.set(mediaKey, media);
+}
+
+function saveColoMedia(ctx, id, height, media) {
+  if (!ctx || typeof ctx.waitUntil !== "function") return;
+  if (typeof caches === "undefined" || !caches.default) return;
+  const copy = {
+    url: media.url,
+    referer: media.referer,
+    kind: media.kind,
+    expires: Math.min(media.expires, Date.now() + MEDIA_CACHE_MS),
+    embedUrl: media.embedUrl || "",
+  };
+  const ttl = Math.max(60, Math.floor((copy.expires - Date.now()) / 1000));
+  const stored = new Response(JSON.stringify(copy), {
+    headers: { "content-type": "application/json", "cache-control": `max-age=${ttl}` },
+  });
+  ctx.waitUntil(caches.default.put(coloMediaKey(id, height), stored).catch(() => {}));
+}
+
+function dropColoMedia(ctx, id, height) {
+  if (!ctx || typeof ctx.waitUntil !== "function") return;
+  if (typeof caches === "undefined" || !caches.default) return;
+  ctx.waitUntil(caches.default.delete(coloMediaKey(id, height)).catch(() => {}));
+}
+
+function playRedirect(request, nextHop) {
+  const target = new URL(request.url);
+  target.searchParams.set("r", String(nextHop));
+  return new Response(null, {
+    status: 307,
+    headers: { ...corsHeaders(), location: target.toString(), "cache-control": "no-store" },
+  });
 }
 
 // Proxy one video request for the player (including Range requests).
 //
 // voe and adblocktape tie the file link to the IP that loaded the embed page.
-// Cloudflare gives each new outbound connection its own IP, so the CDN often
-// answers the file fetch with "403 Forbidden" even though the link is right. A
-// new page load is a new chance. Keep resolving and fetching until the CDN
-// accepts the file fetch. A media address that just worked is tried first, so
-// seeks and follow-up Range requests do not need a new resolve. The embed URL
-// saved with the quality list lets playback skip the video page fetch.
+// Cloudflare gives each request its own outbound connection, and voe's ASN
+// lookup marks some Cloudflare addresses as ASN 1 (unknown); the CDN then
+// refuses the file with "403". All fetches of one request use the same
+// connection, so more tries inside one request do not help: a 307 redirect
+// makes the player send a new request with a new outbound connection.
+//
+// For a seek the Worker keeps the media address that worked before (isolate
+// memory, then the colo Cache API). A seek then only waits for one media fetch
+// on a new connection. A fresh resolve runs only when there is no saved
+// address, or after several hops with it failed.
 async function handlePlay(env, id, qualityPart, request, ctx) {
   if (!ID_RE.test(id)) return text("bad id", 404);
   const qualityText = String(qualityPart).replace(/\.mp4$/i, "");
@@ -1609,7 +1570,39 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   let tapeAttempts = 0;
   const hop = Math.max(0, parseInt(new URL(request.url).searchParams.get("r") || "0", 10) || 0);
 
-  // The saved stream entry holds the embed URL and the page URL, so playback
+  // Saved media address: isolate memory first, then the colo cache.
+  let media = null;
+  const hit = mediaCache.get(mediaKey);
+  if (hit && hit.expires > Date.now()) media = hit;
+  if (!media) {
+    const colo = await getColoMedia(id, height);
+    if (colo) {
+      media = colo;
+      rememberMedia(mediaKey, media);
+    }
+  }
+
+  // Fast path for seeks and follow-up requests: one media fetch, no page load.
+  if (media && hop < PLAY_MEDIA_HOPS) {
+    const opened = await openMediaTries(media, range);
+    if (opened) {
+      media.expires = Date.now() + MEDIA_CACHE_MS;
+      rememberMedia(mediaKey, media);
+      saveColoMedia(ctx, id, height, media);
+      return answerMedia(opened, makeReopen(media, null, ""), request, range, rangeInfo);
+    }
+    if (hop + 1 >= PLAY_MAX_REDIRECTS) return text("stream unavailable", 502);
+    return playRedirect(request, hop + 1);
+  }
+  if (media) {
+    // The saved address failed on several outbound connections in a row, so it
+    // is probably stale. Drop it and resolve a new one.
+    mediaCache.delete(mediaKey);
+    dropColoMedia(ctx, id, height);
+    media = null;
+  }
+
+  // The saved stream entry holds the embed URL and the page URL, so a resolve
   // skips the bestbondagevideos page fetch and the meta shard fetch.
   const saved = await getStreamCache(env, id);
   const savedEmbed = saved && typeof saved.e === "string" ? saved.e : "";
@@ -1620,20 +1613,9 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     pageUrl = entry.p;
   }
 
-  // Fast path: reuse the media address that worked for the last request.
-  const cached = mediaCache.get(mediaKey);
-  if (cached && cached.expires > Date.now()) {
-    const opened = await openMediaTries(cached, range);
-    if (opened) {
-      cached.expires = Date.now() + MEDIA_CACHE_MS;
-      return answerMedia(opened, makeReopen(cached, null, ""), request, range, rangeInfo);
-    }
-    mediaCache.delete(mediaKey);
-  }
-
   for (let attempt = 0; attempt < PLAY_ROUNDS; attempt++) {
-    // Resolve fresh: a saved file link belongs to the outbound IP of the
-    // request that loaded the page.
+    // Resolve fresh: a saved file link belongs to the outbound connection of
+    // the request that loaded the page.
     const video = await resolveForPlay(env, id, pageUrl, savedEmbed, height);
     if (!video) {
       lastError = "stream unavailable";
@@ -1684,36 +1666,36 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
         opened = await openGated(await resolveTapeMedia(embed.link, embed.referer, range), range);
       }
     } else {
-      opened = await openMediaTries(
-        { url: variant.url, referer: video.referer || `${SITE}/`, kind: "voe" },
-        range
-      );
+      // Remember the fresh link even when the media fetch is refused: the next
+      // hop (a new outbound connection) then needs only a media fetch.
+      const resolvedMedia = {
+        expires: Date.now() + MEDIA_CACHE_MS,
+        url: variant.url,
+        referer: video.referer || `${SITE}/`,
+        kind: "voe",
+        embedUrl: video.embedUrl || savedEmbed || "",
+      };
+      rememberMedia(mediaKey, resolvedMedia);
+      saveColoMedia(ctx, id, height, resolvedMedia);
+      opened = await openMediaTries(resolvedMedia, range);
     }
     if (opened) {
-      const media = {
+      const used = {
         expires: Date.now() + MEDIA_CACHE_MS,
         url: opened.url,
         referer: opened.referer,
         kind: opened.kind,
         embedUrl: video.embedUrl || savedEmbed || "",
       };
-      if (mediaCache.size >= MEDIA_CACHE_MAX) mediaCache.delete(mediaCache.keys().next().value);
-      mediaCache.set(mediaKey, media);
-      return answerMedia(opened, makeReopen(media, null, ""), request, range, rangeInfo);
+      rememberMedia(mediaKey, used);
+      saveColoMedia(ctx, id, height, used);
+      return answerMedia(opened, makeReopen(used, null, ""), request, range, rangeInfo);
     }
     lastError = "stream unavailable";
   }
 
-  // Cloudflare picks the outbound IP for a Worker request at random, and voe's
-  // ASN lookup marks some Cloudflare IPs as ASN 1. A redirect makes the
-  // player send a new request, which draws a new outbound IP.
-  if (hop >= PLAY_MAX_REDIRECTS) return text(lastError, 502);
-  const target = new URL(request.url);
-  target.searchParams.set("r", String(hop + 1));
-  return new Response(null, {
-    status: 307,
-    headers: { ...corsHeaders(), location: target.toString(), "cache-control": "no-store" },
-  });
+  if (hop + 1 >= PLAY_MAX_REDIRECTS) return text(lastError, 502);
+  return playRedirect(request, hop + 1);
 }
 
 // ------------------------------------------------------------- data access
