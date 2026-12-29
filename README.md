@@ -7,7 +7,8 @@ repository under `data/` and is refreshed every 15 minutes by GitHub Actions.
 - Discover: one catalog named **BestBondageVideos**. The genre dropdown lists
   only the tags shown on the site's Tags page
   (https://bestbondagevideos.com/tags/: `Bondage`, `Rope`, `Hogtie`, ...), not
-  performer names. "All Genres" shows the newest videos.
+  performer names. The tags are in alphabetical order. "All Genres" shows
+  the newest videos.
 - Search: `BestBondageVideos Search` reads the stored title index in GitHub.
   It never searches the live site.
 - Streams: resolved live, only for the title the user clicks.
