@@ -837,6 +837,38 @@ async function resolveTapeMedia(embedLink, embedReferer, range) {
   return null;
 }
 
+// Optional outside relay (relay/server.mjs) for adblocktape titles. The relay
+// runs on one fixed IP, so the embed page, the get_video gate and the CDN file
+// all come from the same address. Set the Worker secrets RELAY_URL and
+// RELAY_SECRET to use it.
+function relayConfig(env) {
+  const url = String(env.RELAY_URL || "").trim().replace(/\/+$/, "");
+  if (!url) return null;
+  return { url, key: String(env.RELAY_SECRET || "") };
+}
+
+async function fetchRelayTape(relay, embedUrl, range) {
+  const headers = { Accept: "*/*" };
+  if (relay.key) headers["x-relay-key"] = relay.key;
+  if (range) headers.Range = range;
+  let upstream;
+  try {
+    upstream = await fetch(`${relay.url}/tape?embed=${encodeURIComponent(embedUrl)}`, {
+      headers,
+      redirect: "follow",
+    });
+  } catch {
+    return null;
+  }
+  if (upstream.ok || upstream.status === 206) return { upstream, kind: "relay" };
+  try {
+    await upstream.body?.cancel();
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 // Fetch a direct media address. Returns the upstream response when the CDN
 // accepts it (200 or 206), otherwise null.
 async function fetchMediaUrl(media, range) {
@@ -1123,6 +1155,7 @@ async function handlePlay(env, id, qualityPart, request) {
   const range = request.headers.get("range");
   const rangeInfo = parseRangeHeader(range);
   const mediaKey = `${id}:${height}`;
+  const relay = relayConfig(env);
   let lastError = "video page not available";
   let tapeAttempts = 0;
 
@@ -1155,15 +1188,26 @@ async function handlePlay(env, id, qualityPart, request) {
 
     let opened = null;
     if (variant.kind === "tape") {
-      // Streamtape locks the CDN file to the IP/network that loaded the embed.
-      // Cloudflare loads adblocktape.wiki over IPv6 (AS132892) and reaches the
-      // tapecontent CDN over IPv4 (AS13335), so the CDN refuses the file fetch.
       // Stop after two tries and keep the start delay short.
       if (tapeAttempts >= 2) {
-        lastError = "adblocktape stream is locked to another IP";
+        lastError = relay
+          ? "adblocktape relay unavailable"
+          : "adblocktape stream is locked to another IP";
         break;
       }
       tapeAttempts++;
+      if (relay) {
+        // The relay loads the embed and the file from one fixed IP, which
+        // Streamtape requires. It caches the file address for fast seeks, so
+        // do not put its answer in the Worker media cache.
+        opened = await fetchRelayTape(relay, video.embedUrl, range);
+        if (opened) return answer(opened);
+        lastError = "adblocktape relay unavailable";
+        continue;
+      }
+      // Streamtape locks the CDN file to the IP/network that loaded the embed.
+      // Cloudflare loads adblocktape.wiki over IPv6 (AS132892) and reaches the
+      // tapecontent CDN over IPv4 (AS13335), so the CDN refuses the file fetch.
       const embed = await fetchTapeEmbed(video.embedUrl, entry.p);
       if (embed) {
         opened = await resolveTapeMedia(embed.link, embed.referer, range);

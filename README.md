@@ -95,15 +95,34 @@ element; the Worker reads that link (no JS execution), follows the 302 to the
 tapecontent CDN file and proxies the bytes through `/play/<id>/auto.mp4`. The
 stream list shows one entry: `Auto · H.264`.
 
-Playback limit: Streamtape locks the CDN file to the network that loaded the
-embed page. The Cloudflare Worker loads `adblocktape.wiki` (a Cloudflare zone)
-over its IPv6 address (Cloudflare AS132892), but reaches the tapecontent CDN
-(outside Cloudflare) over IPv4 (Cloudflare AS13335). The CDN answers those
-fetches with 403 (`This download link is not for you (132892,13335)`), and
-retries do not change this. So the stream entry appears, but `/play` returns
-502 for adblocktape titles. Playing these titles needs a relay outside
-Cloudflare (for example a MediaFlow Proxy server), because such a relay uses
-the same address for the embed, the `get_video` gate and the CDN file.
+Streamtape locks the CDN file to the IP address that loaded the embed page.
+The Cloudflare Worker loads `adblocktape.wiki` (a Cloudflare zone) over its
+IPv6 address (Cloudflare AS132892), but reaches the tapecontent CDN (outside
+Cloudflare) over IPv4 (Cloudflare AS13335). The CDN answers those fetches with
+403 (`This download link is not for you (132892,13335)`), and retries do not
+change this.
+
+Playback through the relay (`relay/server.mjs`): run the relay on a server
+outside Cloudflare with one fixed IP, for example a small VPS in Canada. The
+relay loads the embed, the `get_video` gate and the CDN file from that one IP,
+so the CDN accepts the file. It caches the file address for 10 minutes, so
+Range requests (seeks) are fast. The Worker calls the relay for adblocktape
+playback when the secrets `RELAY_URL` and `RELAY_SECRET` are set. Without them
+the stream entry still appears, but `/play` returns 502 for adblocktape
+titles.
+
+Run the relay with Docker:
+
+```bash
+docker build -t bb-relay relay/
+docker run -d --name bb-relay --restart unless-stopped \
+  -p 127.0.0.1:8080:8080 -e RELAY_SECRET=<long-random-key> bb-relay
+```
+
+Put an HTTPS reverse proxy (for example Caddy) in front of `127.0.0.1:8080`.
+The relay accepts only adblocktape/Streamtape hosts and needs the
+`x-relay-key` header (`/tape?embed=<url>` with an optional `Range` header).
+`/health` answers without a key.
 
 ### Seeking
 
@@ -120,10 +139,16 @@ and returns a normal 206 window (`Content-Range`, `Content-Length`).
 | `CLOUDFLARE_API_TOKEN` | deploy workflow | Cloudflare API token (Workers Scripts: Edit) |
 | `CLOUDFLARE_ACCOUNT_ID` | deploy workflow | Cloudflare account ID |
 | `GH_DISPATCH_TOKEN` | deploy workflow -> Worker secret | Fine-grained GitHub token for this repo: Actions write, Contents read and write |
+| `RELAY_URL` | deploy workflow -> Worker secret | Optional. Public HTTPS base URL of the relay (for example `https://<ip>.sslip.io`) |
+| `RELAY_SECRET` | deploy workflow -> Worker secret | Optional. Key shared with the relay (`RELAY_SECRET`) |
 
 `GH_DISPATCH_TOKEN` lets the Worker cron start the scrape workflow and lets the
 Worker write the stream cache to `data/streams/bv/`. Without it the addon
 still works; the stream cache is just not saved.
+
+`RELAY_URL` and `RELAY_SECRET` turn on adblocktape playback through the relay.
+Without them the addon still works; adblocktape titles show a stream entry but
+return 502 on play.
 
 ## Local checks
 
