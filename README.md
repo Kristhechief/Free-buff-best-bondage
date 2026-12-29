@@ -83,11 +83,12 @@ read the height) and `fallback` (extra MP4 files when present).
 The file address is tied to the IP address that loaded the page. voe also
 writes the ASN of that IP into the link, and the CDN checks it. voe's database
 lists some Cloudflare outbound IPs as ASN 1 (unknown), and the CDN then refuses
-the file (403, or headers with no bytes). The Worker resolves the page itself,
-checks the link's ASN, runs fresh resolves in parallel, waits for the first
-byte and retries the fetch. When the Worker's outbound IP is not usable,
-`/play` redirects (307) to a new request (up to 8 times) so the player gets a
-new outbound IP, then returns 502.
+the file (403, or headers with no bytes). All fetches of one Worker request
+leave through the same outbound IP (checked: parallel fetches get the same
+answer), so more tries inside one request do not help. The Worker resolves the
+page itself, checks the link's ASN and waits for the first byte. When the
+outbound IP is not usable, `/play` redirects (307) to a new request (up to 12
+times) so the player gets a new outbound IP, then returns 502.
 
 ### Streams: adblocktape.wiki (Streamtape)
 
@@ -129,10 +130,15 @@ The relay accepts only adblocktape/Streamtape hosts and needs the
 
 ### Seeking
 
-The media address that worked for a request is kept in Worker memory for 5
-minutes. The next Range request (a seek) tries that address first, so it does
-not need a new page resolve. Each media fetch must send its first byte within
-2.5 seconds; a fetch that only sends headers is cancelled and tried again.
+The media address that worked for a request is kept for 10 minutes: in Worker
+memory, then in the colo Cache API (shared by all isolates of one Cloudflare
+location). The next Range request (a seek) tries that address first, so it
+needs only one media fetch on a new connection: no video page load, no voe
+page load and no resolve. A fresh resolve runs only when there is no saved
+address, or after 8 hops with it failed (a stale link, for example). Each
+media fetch must send its first byte within 1.3 seconds; a fetch that only
+sends headers is cancelled and the request redirects at once. A refused link
+answers 403 in about 0.2 seconds, so one bad hop is cheap.
 When a stream stops sending bytes, the Worker reconnects for the missing byte
 window, so the player keeps one normal 206 response. If a CDN ignores the
 Range header and answers 200 with the whole file, the Worker skips the bytes
@@ -142,9 +148,12 @@ before the requested position and returns a normal 206 window (`Content-Range`,
 ### What the Worker cannot fix
 
 voe's ASN check and Streamtape's IP lock both fail for some Cloudflare outbound
-IPs. Without the relay secrets, adblocktape titles return 502, and voe playback
-works only when Cloudflare's outbound IP is accepted (the Worker retries and
-redirects to get one). A relay on one fixed IP outside Cloudflare fixes both.
+IPs, and a Worker cannot choose its outbound IP. Measured for voe: about 1 in 5
+outbound connections is accepted for the media file. A seek therefore usually
+needs a few redirects (each one a new connection): expected about 3 to 5
+seconds, and up to 12 hops (about 10 seconds) before 502. Without the relay
+secrets, adblocktape titles return 502. A relay on one fixed IP outside
+Cloudflare fixes both.
 
 ## Secrets (repository settings)
 

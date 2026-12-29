@@ -53,7 +53,7 @@ const CACHE_MAX = 60;
 const PLAY_ROUNDS = 1;
 // Max redirects for one player request. Each redirect is a new client request
 // with a new outbound connection, and voe's CDN accepts only some of them.
-const PLAY_MAX_REDIRECTS = 8;
+const PLAY_MAX_REDIRECTS = 12;
 // A media address that just worked stays valid for a short time. Trying it
 // first makes seeks and repeat Range requests fast: a seek needs no page load
 // and no resolve, only a new media fetch.
@@ -61,7 +61,7 @@ const MEDIA_CACHE_MS = 10 * 60 * 1000;
 const MEDIA_CACHE_MAX = 40;
 // First hops that try the saved media address before a fresh resolve replaces
 // it. The address may be stale, or the outbound connection may be refused.
-const PLAY_MEDIA_HOPS = 6;
+const PLAY_MEDIA_HOPS = 8;
 // A CDN connection sometimes sends response headers, then stops sending
 // bytes. Reconnect for the rest of the byte window after this idle time.
 const PLAY_STALL_MS = 4000;
@@ -69,7 +69,7 @@ const PLAY_STALL_MS = 4000;
 const PLAY_RECONNECTS = 6;
 // A media fetch must send its first byte within this time. A CDN answer
 // tied to another outbound IP sends headers, then no bytes.
-const PLAY_GATE_MS = 1800;
+const PLAY_GATE_MS = 1300;
 // Cloudflare's ASN. voe puts the ASN of the calling IP in its file links, and
 // its database maps some Cloudflare IPs to ASN 1 (unknown). Those links get
 // headers but no bytes from the CDN.
@@ -228,16 +228,6 @@ export default {
       }
       if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
         return handleStream(env, stripJson(segments[2]), url.origin, ctx);
-      }
-      if (segments[0] === "probe-cache") {
-        try {
-          const key = new Request("https://bb-media-cache.internal/probe");
-          await caches.default.put(key, new Response("ok", { headers: { "cache-control": "max-age=60" } }));
-          const got = await caches.default.match(key);
-          return text(got ? `hit:${await got.text()}` : "miss");
-        } catch (error) {
-          return text(`err:${String((error && error.message) || error)}`);
-        }
       }
       if (segments[0] === "play" && segments[1]) {
         return handlePlay(env, stripJson(segments[1]), segments[2] || "", request, ctx);
@@ -914,24 +904,18 @@ async function fetchRelayTape(relay, embedUrl, range) {
 
 // Fetch a direct media address. Returns the upstream response when the CDN
 // accepts it (200 or 206), otherwise null.
-async function fetchMediaUrl(media, range, info) {
+async function fetchMediaUrl(media, range) {
   const headers = {
     "User-Agent": PAGE_UA,
     Accept: "*/*",
     Referer: media.referer || `${SITE}/`,
   };
   if (range) headers.Range = range;
-  const t0 = Date.now();
   let upstream = null;
   try {
     upstream = await fetch(media.url, { headers, redirect: "follow" });
   } catch {
     upstream = null;
-  }
-  if (info) {
-    info.headMs = Date.now() - t0;
-    info.status = upstream ? upstream.status : -1;
-    info.ct = upstream ? upstream.headers.get("content-type") || "" : "";
   }
   if (!upstream) return null;
   if (upstream.ok || upstream.status === 206) {
@@ -1284,11 +1268,10 @@ function bodyFromFirst(first, reader) {
 // outbound IP sends headers, then no bytes; treat that as a failed try.
 // Returns opened with {win, reader, first}, opened as-is when there is nothing
 // to gate (no body, or a 200 answer to a Range request), or null.
-async function openGated(opened, range, gateMs = PLAY_GATE_MS, info = null) {
+async function openGated(opened, range, gateMs = PLAY_GATE_MS) {
   if (!opened) return null;
   const upstream = opened.upstream;
   const body = upstream.body;
-  const t0 = Date.now();
   if (!body) return opened;
   if (range && upstream.status === 200) return opened;
   const win = windowFromResponse(upstream);
@@ -1299,10 +1282,6 @@ async function openGated(opened, range, gateMs = PLAY_GATE_MS, info = null) {
     first = await readChunk(reader, gateMs);
   } catch {
     first = null;
-  }
-  if (info) {
-    info.gateMs = Date.now() - t0;
-    info.gate = first === READ_TIMEOUT ? "to" : first === null ? "eof" : "ok";
   }
   if (first === READ_TIMEOUT || first === null) {
     try {
@@ -1317,16 +1296,16 @@ async function openGated(opened, range, gateMs = PLAY_GATE_MS, info = null) {
 
 // Open one media URL with several gated tries. Each fetch is a new outbound
 // connection, so a link tied to another IP can still work on the next try.
-async function openMediaTries(media, range, info = null) {
+async function openMediaTries(media, range) {
   const started = Date.now();
   for (let t = 0; t < PLAY_OPEN_TRIES; t++) {
     let opened = null;
     try {
-      opened = await fetchMediaUrl(media, range, info);
+      opened = await fetchMediaUrl(media, range);
     } catch {
       opened = null;
     }
-    const gated = await openGated(opened, range, PLAY_GATE_MS, info);
+    const gated = await openGated(opened, range);
     if (gated) {
       gated.openMs = Date.now() - started;
       gated.opens = t + 1;
@@ -1544,15 +1523,13 @@ function dropColoMedia(ctx, id, height) {
   ctx.waitUntil(caches.default.delete(coloMediaKey(id, height)).catch(() => {}));
 }
 
-function playRedirect(request, nextHop, info = null) {
+function playRedirect(request, nextHop) {
   const target = new URL(request.url);
   target.searchParams.set("r", String(nextHop));
-  const headers = { ...corsHeaders(), location: target.toString(), "cache-control": "no-store" };
-  if (info) {
-    info.hop = nextHop - 1;
-    headers["x-play-hop"] = JSON.stringify(info);
-  }
-  return new Response(null, { status: 307, headers });
+  return new Response(null, {
+    status: 307,
+    headers: { ...corsHeaders(), location: target.toString(), "cache-control": "no-store" },
+  });
 }
 
 // Proxy one video request for the player (including Range requests).
@@ -1582,8 +1559,6 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
   let lastError = "video page not available";
   let tapeAttempts = 0;
   const hop = Math.max(0, parseInt(new URL(request.url).searchParams.get("r") || "0", 10) || 0);
-  const dbg = new URL(request.url).searchParams.has("dbg");
-  const newInfo = () => (dbg ? {} : null);
 
   // Saved media address: isolate memory first, then the colo cache.
   let media = null;
@@ -1599,11 +1574,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
 
   // Fast path for seeks and follow-up requests: one media fetch, no page load.
   if (media && hop < PLAY_MEDIA_HOPS) {
-    const info = newInfo();
-    const t0 = Date.now();
-    const opened = await openMediaTries(media, range, info);
-    if (info) info.mode = "cached";
-    if (info) info.ms = Date.now() - t0;
+    const opened = await openMediaTries(media, range);
     if (opened) {
       media.expires = Date.now() + MEDIA_CACHE_MS;
       rememberMedia(mediaKey, media);
@@ -1611,7 +1582,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
       return answerMedia(opened, makeReopen(media, null, ""), request, range, rangeInfo);
     }
     if (hop + 1 >= PLAY_MAX_REDIRECTS) return text("stream unavailable", 502);
-    return playRedirect(request, hop + 1, info);
+    return playRedirect(request, hop + 1);
   }
   if (media) {
     // The saved address failed on several outbound connections in a row, so it
@@ -1696,18 +1667,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
       };
       rememberMedia(mediaKey, resolvedMedia);
       saveColoMedia(ctx, id, height, resolvedMedia);
-      const info = newInfo();
-      const t0 = Date.now();
-      opened = await openMediaTries(resolvedMedia, range, info);
-      if (info) {
-        info.mode = "fresh";
-        info.ms = Date.now() - t0;
-        info.lastHop = info.hop;
-      }
-      if (!opened && info) {
-        if (hop + 1 >= PLAY_MAX_REDIRECTS) return text("stream unavailable", 502);
-        return playRedirect(request, hop + 1, info);
-      }
+      opened = await openMediaTries(resolvedMedia, range);
     }
     if (opened) {
       const used = {
