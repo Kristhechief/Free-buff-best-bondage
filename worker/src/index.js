@@ -170,6 +170,32 @@ export default {
       if (segments.length === 0) {
         return text(`${SITE_NAME} addon for Nuvio. Manifest: /manifest.json\n`);
       }
+      if (segments[0] === "dbg") {
+        const target = url.searchParams.get("u");
+        const voeCode = url.searchParams.get("voe");
+        if (voeCode) {
+          const page = await fetchVoePage(`https://voe.sx/e/${voeCode}`);
+          if (!page) return json({ error: "no page" });
+          const cfg = extractVoePayload(page.html);
+          return json({ page: page.url, source: cfg && cfg.source, direct: cfg && cfg.direct_access_url, hasCfg: !!cfg });
+        }
+        if (!target) return text("no u");
+        const times = Number(url.searchParams.get("n") || 1);
+        const out = [];
+        for (let i = 0; i < times; i++) {
+          try {
+            const r = await fetch(target, {
+              headers: { "User-Agent": PAGE_UA, Referer: "https://brittanytotalunder.com/", Accept: "*/*", Range: "bytes=0-1500" },
+              redirect: "follow",
+            });
+            const buf = new Uint8Array(await r.arrayBuffer());
+            out.push({ status: r.status, ct: r.headers.get("content-type"), len: buf.length, first: String.fromCharCode(...buf.slice(0, 8)) });
+          } catch (error) {
+            out.push({ error: String(error) });
+          }
+        }
+        return json(out);
+      }
       if (segments.length === 1 && stripJson(segments[0]) === "manifest") {
         return handleManifest(env);
       }
