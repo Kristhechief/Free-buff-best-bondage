@@ -198,10 +198,12 @@ export default {
               );
               return json({ tok, par: rs });
             }
+            const extra = {};
+            if (url.searchParams.get("hdr") === "close") { extra.Connection = "close"; extra["Keep-Alive"] = "timeout=0"; }
             for (let i = 0; i < media; i++) {
               let st = "err";
               try {
-                const r = await fetch(d, { headers: { "User-Agent": PAGE_UA, Referer: "https://brittanytotalunder.com/", Accept: "*/*", Range: "bytes=0-1500" } });
+                const r = await fetch(d, { headers: { "User-Agent": PAGE_UA, Referer: "https://brittanytotalunder.com/", Accept: "*/*", Range: "bytes=0-1500", ...extra } });
                 st = r.status;
                 await r.body?.cancel();
               } catch {}
