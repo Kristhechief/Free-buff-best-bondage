@@ -245,6 +245,9 @@ export default {
       if (segments[0] === "dbgv" && segments[1]) {
         return handleDbgV(env, stripJson(segments[1]));
       }
+      if (segments[0] === "dbgp" && segments[1]) {
+        return handleDbgP(env, stripJson(segments[1]), segments[2] || "720p");
+      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
@@ -1830,6 +1833,61 @@ function saveColoDirect(ctx, id, value) {
     headers: { "content-type": "application/json", "cache-control": `max-age=${ttl}` },
   });
   ctx.waitUntil(caches.default.put(coloDirectKey(id), stored).catch(() => {}));
+}
+
+// Temporary debug: copy of the handlePlay fresh resolve, with details.
+async function handleDbgP(env, id, qualityPart) {
+  const height = parseInt(String(qualityPart).replace(/\D+/g, ""), 10) || 720;
+  const out = { attempts: [] };
+  try {
+    const t = await fetch("https://www.cloudflare.com/cdn-cgi/trace");
+    const tt = await t.text();
+    out.trace = (tt.match(/ip=([^\n]+)/) || [])[1] || "";
+  } catch {}
+  const entry = await getIndexEntry(env, id);
+  const saved = await getStreamCache(env, id);
+  const pageUrl = (saved && saved.p) || (entry && entry.p) || "";
+  const savedEmbed = (saved && saved.e) || "";
+  for (let a = 0; a < 5; a++) {
+    const row = { a };
+    try {
+      const video = await loadVideo(env, id, pageUrl, true, { embedUrl: savedEmbed, wantHeight: height });
+      if (!video) {
+        row.video = "null";
+        out.attempts.push(row);
+        continue;
+      }
+      const v = video.variants.find((x) => x.height === height) || video.variants[0];
+      row.variants = video.variants.map((x) => x.height + ":" + x.kind);
+      if (!v) {
+        row.variant = "none";
+        out.attempts.push(row);
+        continue;
+      }
+      try {
+        const u = new URL(v.url);
+        row.p = { i: u.searchParams.get("i"), asn: u.searchParams.get("asn"), sp: u.searchParams.get("sp") };
+      } catch {}
+      row.asnOk = v.asnOk;
+      row.kind = v.kind;
+      const opened = await fetchMediaUrl({ url: v.url, referer: video.referer || `${SITE}/`, kind: v.kind || "voe" }, "bytes=0-1023");
+      if (opened) {
+        const gated = await openGated(opened, "bytes=0-1023");
+        row.media = gated ? "ok" : "gated-null";
+        if (gated) {
+          try {
+            await gated.upstream.body?.cancel();
+          } catch {}
+        }
+      } else {
+        row.media = "null";
+      }
+    } catch (e) {
+      row.err = String((e && e.message) || e);
+    }
+    out.attempts.push(row);
+  }
+  return json(out, 200, 0);
 }
 
 // Temporary debug: resolve the voe page from Cloudflare and try the media.
