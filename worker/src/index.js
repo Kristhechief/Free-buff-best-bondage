@@ -79,6 +79,9 @@ const PLAY_RECONNECTS = 6;
 // A media fetch must send its first byte within this time. A CDN answer
 // tied to another outbound IP sends headers, then no bytes.
 const PLAY_GATE_MS = 1300;
+// A seek (Range that starts after byte 0) can need longer before the CDN
+// sends the first byte on a fresh link.
+const PLAY_SEEK_GATE_MS = 6000;
 // Cloudflare's ASN. voe puts the ASN of the calling IP in its file links, and
 // its database maps some Cloudflare IPs to ASN 1 (unknown). Those links get
 // headers but no bytes from the CDN.
@@ -1537,8 +1540,9 @@ async function openGated(opened, range, gateMs = PLAY_GATE_MS) {
   if (!win) return opened;
   const reader = body.getReader();
   let first = null;
+  const wait = range && !/^bytes=0-/i.test(range) ? Math.max(gateMs, PLAY_SEEK_GATE_MS) : gateMs;
   try {
-    first = await readChunk(reader, gateMs);
+    first = await readChunk(reader, wait);
   } catch {
     first = null;
   }
