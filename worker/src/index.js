@@ -291,7 +291,7 @@ async function handleManifest(env) {
   const home = catalogs.find((c) => c.id === "bv-home") || { id: "bv-home", name: "Home" };
   const manifest = {
     id: "community.bestbondagevideos.catalogs",
-    version: "1.0.0",
+    version: "1.1.0",
     name: SITE_NAME,
     description: "BestBondageVideos catalogs by tag, plus title search, with video sources.",
     types: ["movie"],
