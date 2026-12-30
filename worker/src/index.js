@@ -2173,10 +2173,23 @@ async function handleDbgResolve(env, id) {
     directAsn = m;
     usable = directLinksUsable(c);
   } catch (e) { directAsn = String(e); }
+  let trInfo = null;
+  try {
+    const t = toTranslateUrl(embedUrl);
+    const r = await fetch(t, { headers: PAGE_HEADERS, redirect: "follow" });
+    const html = await r.text();
+    trInfo = { status: r.status, len: html.length, head: html.slice(0, 80) };
+  } catch (e) { trInfo = { error: String(e && e.message) }; }
+  const via = await followVoeViaTranslate(embedUrl);
+  let viaConfig = null;
+  try { viaConfig = via ? extractVoePayload(via.html) : null; } catch (e) { viaConfig = "err:" + String(e && e.message); }
   const resolved = await resolveDirect(embedUrl, "");
   return json({
     directAsn,
     usable,
+    trInfo,
+    via: via ? { len: via.html.length, url: via.url } : null,
+    viaConfig: viaConfig ? { asn: ((viaConfig.source || "") + "&" + (viaConfig.direct_access_url || "")).match(/asn=\d+/g), err: viaConfig.err || undefined } : viaConfig,
     sources: resolved ? resolved.sources.map(s => ({ type: s.type, asn: (s.url.match(/[?&]asn=[^&]*/) || [""])[0], host: new URL(s.url).hostname.slice(0, 40) })) : null,
   });
 }
