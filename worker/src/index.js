@@ -1892,6 +1892,27 @@ async function handleDbgV(env, id) {
   out.fbP = (cfg.fallback || []).map((f) => pick((f && (f.file || f.url)) || ""));
   out.directTest = await test("direct", cfg.direct_access_url || "", referer);
   out.sourceTest = await test("source", cfg.source || "", referer);
+  try {
+    const mres = await fetch(cfg.source, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: referer } });
+    const mtext = await mres.text();
+    out.master = mtext.slice(0, 1200);
+    const vline = mtext.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
+    if (vline) {
+      const vurl = new URL(vline, cfg.source).href;
+      const vres = await fetch(vurl, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: referer } });
+      const vtext = await vres.text();
+      out.variantStatus = vres.status;
+      out.variantHead = vtext.slice(0, 400);
+      const sline = vtext.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
+      if (sline) {
+        const surl = new URL(sline, vurl).href;
+        out.segURL = surl.slice(0, 200);
+        out.segTest = await test("segment", surl, referer);
+      }
+    }
+  } catch (e) {
+    out.hlsErr = String((e && e.message) || e);
+  }
   if (cfg.fallback && cfg.fallback[0]) {
     out.fbTest = await test("fb", cfg.fallback[0].file || cfg.fallback[0].url || "", referer);
   }
