@@ -50,7 +50,7 @@ const CACHE_MAX = 60;
 // Resolve -> open rounds per playback request before a redirect to a new
 // request. All fetches of one request leave through the same outbound
 // connection, so a second round in the same request adds nothing.
-const PLAY_ROUNDS = 1;
+const PLAY_ROUNDS = 5;
 // Max redirects for one player request. Each redirect is a new client request
 // with a new outbound connection, and voe's CDN accepts only some of them.
 const PLAY_MAX_REDIRECTS = 12;
@@ -70,7 +70,7 @@ const DIRECT_BAD_CACHE_MS = 2 * 60 * 1000;
 const DIRECT_CACHE_MAX = 40;
 // First hops that try the saved media address before a fresh resolve replaces
 // it. The address may be stale, or the outbound connection may be refused.
-const PLAY_MEDIA_HOPS = 8;
+const PLAY_MEDIA_HOPS = 3;
 // A CDN connection sometimes sends response headers, then stops sending
 // bytes. Reconnect for the rest of the byte window after this idle time.
 const PLAY_STALL_MS = 4000;
@@ -241,12 +241,6 @@ export default {
       }
       if (segments[0] === "play" && segments[1]) {
         return handlePlay(env, stripJson(segments[1]), segments[2] || "", request, ctx);
-      }
-      if (segments[0] === "dbgv" && segments[1]) {
-        return handleDbgV(env, stripJson(segments[1]));
-      }
-      if (segments[0] === "dbgp" && segments[1]) {
-        return handleDbgP(env, stripJson(segments[1]), segments[2] || "720p");
       }
       return json({ error: "not found" }, 404);
     } catch (error) {
@@ -485,16 +479,12 @@ async function handleStream(env, id, origin, ctx) {
     else await task;
   }
 
-  // Direct HLS/MP4 entries for voe titles: Nuvio's own player fetches the
-  // media, so seeks need no Worker round trip. The proxy entries (which go
-  // through /play) stay in the list as a fallback.
-  const direct = embedUrl && isVoeUrl(embedUrl)
-    ? await getDirectSources(env, id, embedUrl, pageTitle || id, ctx)
-    : null;
+  // voe's CDN ties a media link to the network that loaded the page, so a
+  // direct link resolved here does not play on the viewer's device. All
+  // entries go through /play, which resolves and fetches from the same
+  // Cloudflare request and retries until the CDN accepts the media fetch.
   const title = pageTitle || id;
-  const streams = [];
-  if (direct) streams.push(...directStreams(direct, title));
-  streams.push(...streamsFromVariants(variants, title, id, origin));
+  const streams = streamsFromVariants(variants, title, id, origin);
   return json({ streams }, 200, 0);
 }
 
@@ -1457,11 +1447,9 @@ function resolveForPlay(env, id, pageUrl, embedUrl, height) {
   const key = `${id}:${height}:${embedUrl ? "e" : "p"}`;
   const active = resolveLocks.get(key);
   if (active) return active;
-  const usable = (video) => {
-    const variant = video && video.variants && video.variants.find((v) => v.height === height);
-    if (!variant) return false;
-    return variant.kind === "tape" || variant.asnOk !== false;
-  };
+  const usable = (video) => !!(
+    video && video.variants && video.variants.find((v) => v.height === height)
+  );
   const task = new Promise((resolve) => {
     let left = RESOLVE_RACES;
     let fallback = null;
@@ -1835,165 +1823,6 @@ function saveColoDirect(ctx, id, value) {
   ctx.waitUntil(caches.default.put(coloDirectKey(id), stored).catch(() => {}));
 }
 
-// Temporary debug: copy of the handlePlay fresh resolve, with details.
-async function handleDbgP(env, id, qualityPart) {
-  const height = parseInt(String(qualityPart).replace(/\D+/g, ""), 10) || 720;
-  const out = { attempts: [] };
-  try {
-    const t = await fetch("https://www.cloudflare.com/cdn-cgi/trace");
-    const tt = await t.text();
-    out.trace = (tt.match(/ip=([^\n]+)/) || [])[1] || "";
-  } catch {}
-  const entry = await getIndexEntry(env, id);
-  const saved = await getStreamCache(env, id);
-  const pageUrl = (saved && saved.p) || (entry && entry.p) || "";
-  const savedEmbed = (saved && saved.e) || "";
-  for (let a = 0; a < 5; a++) {
-    const row = { a };
-    try {
-      const video = await loadVideo(env, id, pageUrl, true, { embedUrl: savedEmbed, wantHeight: height });
-      if (!video) {
-        row.video = "null";
-        out.attempts.push(row);
-        continue;
-      }
-      const v = video.variants.find((x) => x.height === height) || video.variants[0];
-      row.variants = video.variants.map((x) => x.height + ":" + x.kind);
-      if (!v) {
-        row.variant = "none";
-        out.attempts.push(row);
-        continue;
-      }
-      try {
-        const u = new URL(v.url);
-        row.p = { i: u.searchParams.get("i"), asn: u.searchParams.get("asn"), sp: u.searchParams.get("sp") };
-      } catch {}
-      row.asnOk = v.asnOk;
-      row.kind = v.kind;
-      const opened = await fetchMediaUrl({ url: v.url, referer: video.referer || `${SITE}/`, kind: v.kind || "voe" }, "bytes=0-1023");
-      if (opened) {
-        const gated = await openGated(opened, "bytes=0-1023");
-        row.media = gated ? "ok" : "gated-null";
-        if (gated) {
-          try {
-            await gated.upstream.body?.cancel();
-          } catch {}
-        }
-      } else {
-        row.media = "null";
-      }
-    } catch (e) {
-      row.err = String((e && e.message) || e);
-    }
-    out.attempts.push(row);
-  }
-  return json(out, 200, 0);
-}
-
-// Temporary debug: resolve the voe page from Cloudflare and try the media.
-async function handleDbgV(env, id) {
-  const out = {};
-  const entry = await getIndexEntry(env, id);
-  if (!entry) return json({ err: "no entry" });
-  const saved = await getStreamCache(env, id);
-  let embed = (saved && saved.e) || "";
-  if (!embed) {
-    const video = await loadVideo(env, id, entry.p);
-    embed = (video && video.embedUrl) || "";
-  }
-  out.embed = embed;
-  const pick = (u) => {
-    try {
-      const s = new URL(u).searchParams;
-      return { i: s.get("i"), asn: s.get("asn"), sp: s.get("sp") };
-    } catch {
-      return null;
-    }
-  };
-  const test = async (label, url, referer) => {
-    if (!url) return { label, err: "no url" };
-    try {
-      const r = await fetch(url, {
-        headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: referer, Range: "bytes=0-1023" },
-        redirect: "follow",
-      });
-      const b = await r.arrayBuffer();
-      return {
-        label,
-        status: r.status,
-        ct: r.headers.get("content-type"),
-        cr: r.headers.get("content-range"),
-        len: b.byteLength,
-        head: new TextDecoder().decode(b.slice(0, 12)),
-      };
-    } catch (e) {
-      return { label, err: String(e && e.message) };
-    }
-  };
-  const voe = await fetchVoePage(embed);
-  if (!voe) {
-    out.voe = "fail";
-    return json(out);
-  }
-  out.pageUrl = voe.url;
-  const cfg = extractVoePayload(voe.html);
-  if (!cfg) {
-    out.cfg = "fail";
-    return json(out);
-  }
-  let referer = `${SITE}/`;
-  try {
-    referer = new URL(voe.url).origin + "/";
-  } catch {}
-  out.directP = pick(cfg.direct_access_url || "");
-  out.sourceP = pick(cfg.source || "");
-  out.fbP = (cfg.fallback || []).map((f) => pick((f && (f.file || f.url)) || ""));
-  out.directTest = await test("direct", cfg.direct_access_url || "", referer);
-  out.sourceTest = await test("source", cfg.source || "", referer);
-  try {
-    const mres = await fetch(cfg.source, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: referer } });
-    const mtext = await mres.text();
-    out.master = mtext.slice(0, 1200);
-    const vline = mtext.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
-    if (vline) {
-      const vurl = new URL(vline, cfg.source).href;
-      const vres = await fetch(vurl, { headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: referer } });
-      const vtext = await vres.text();
-      out.variantStatus = vres.status;
-      out.variantHead = vtext.slice(0, 400);
-      const sline = vtext.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith("#"));
-      if (sline) {
-        const surl = new URL(sline, vurl).href;
-        out.segURL = surl.slice(0, 200);
-        out.segTest = await test("segment", surl, referer);
-      }
-    }
-  } catch (e) {
-    out.hlsErr = String((e && e.message) || e);
-  }
-  if (cfg.fallback && cfg.fallback[0]) {
-    out.fbTest = await test("fb", cfg.fallback[0].file || cfg.fallback[0].url || "", referer);
-  }
-  try {
-    const via = await followVoeViaTranslate(embed);
-    if (via) {
-      const c2 = extractVoePayload(via.html);
-      if (c2) {
-        let r2 = `${SITE}/`;
-        try {
-          r2 = new URL(via.url).origin + "/";
-        } catch {}
-        out.trSourceP = pick(c2.source || "");
-        out.trSourceTest = await test("trsource", c2.source || "", r2);
-        out.trDirectTest = await test("trdirect", c2.direct_access_url || "", r2);
-      }
-    }
-  } catch (e) {
-    out.trErr = String((e && e.message) || e);
-  }
-  return json(out, 200, 0);
-}
-
 function playRedirect(request, nextHop) {
   const target = new URL(request.url);
   target.searchParams.set("r", String(nextHop));
@@ -2084,11 +1913,6 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     }
     const variant = video.variants.find((v) => v.height === height);
     if (!variant) return text("quality not available", 404);
-    if (variant.kind !== "tape" && variant.asnOk === false) {
-      lastError = "stream unavailable";
-      continue;
-    }
-
     // Older cache entries have no embed URL. Save it for the next playback.
     if (ctx && typeof ctx.waitUntil === "function" && saved && !savedEmbed && video.embedUrl) {
       const updated = {
