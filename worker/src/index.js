@@ -59,6 +59,12 @@ const PLAY_MAX_REDIRECTS = 12;
 // and no resolve, only a new media fetch.
 const MEDIA_CACHE_MS = 10 * 60 * 1000;
 const MEDIA_CACHE_MAX = 40;
+// Direct stream list (HLS/MP4 addresses for Nuvio's own player) per video id.
+// The player then fetches the media from its own IP and seeks natively. The
+// address is tied to the ASN of the Worker's outbound IP, so the proxy entries
+// stay in the stream list as a fallback.
+const DIRECT_CACHE_MS = 20 * 60 * 1000;
+const DIRECT_CACHE_MAX = 40;
 // First hops that try the saved media address before a fresh resolve replaces
 // it. The address may be stale, or the outbound connection may be refused.
 const PLAY_MEDIA_HOPS = 8;
@@ -195,6 +201,7 @@ const SEARCH_CATALOGS = [
 const dataCache = new Map();
 const voeCache = new Map(); // video id -> {expires, title, referer, variants: [{height, codec, url}]}
 const mediaCache = new Map(); // "<id>:<height>" -> {expires, url, referer, kind}
+const directCache = new Map(); // video id -> {expires, title, referer, sources}
 
 export default {
   async fetch(request, env, ctx) {
@@ -440,34 +447,150 @@ async function handleStream(env, id, origin, ctx) {
   // Fast path: quality list that was resolved before (saved in
   // data/streams/bv/<bucket>.json in the GitHub repo).
   const cached = await getStreamCache(env, id);
-  const cachedVariants = variantsFromCache(cached, now);
-  if (cachedVariants.length) {
-    return json({ streams: streamsFromVariants(cachedVariants, cached.t || id, id, origin) }, 200, 0);
+  let variants = variantsFromCache(cached, now);
+  let pageTitle = (cached && cached.t) || "";
+  let embedUrl = cached && typeof cached.e === "string" ? cached.e : "";
+
+  if (!variants.length) {
+    const entry = await getIndexEntry(env, id);
+    if (!entry || !entry.p) return json({ streams: [] }, 200, 0);
+
+    const video = await loadVideo(env, id, entry.p);
+    if (!video || !video.variants.length) return json({ streams: [] }, 200, 0);
+
+    variants = video.variants.map((variant) => ({ height: variant.height, codec: variant.codec }));
+    pageTitle = video.title || pageTitle || id;
+    if (video.embedUrl) embedUrl = video.embedUrl;
+
+    // Save the quality list and the embed URL to the GitHub cache for the next
+    // click. The embed URL lets playback skip the bestbondagevideos page fetch.
+    const entryToSave = {
+      t: pageTitle,
+      x: now + STREAM_CACHE_TTL_S,
+      v: variants.map((variant) => [variant.height, variant.codec]),
+    };
+    if (embedUrl) entryToSave.e = embedUrl;
+    if (entry.p) entryToSave.p = entry.p;
+    const task = saveStreamCache(env, id, entryToSave);
+    if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
+    else await task;
   }
 
-  const entry = await getIndexEntry(env, id);
-  if (!entry || !entry.p) return json({ streams: [] }, 200, 0);
-
-  const video = await loadVideo(env, id, entry.p);
-  if (!video || !video.variants.length) return json({ streams: [] }, 200, 0);
-
-  const variants = video.variants.map((variant) => ({ height: variant.height, codec: variant.codec }));
-  const pageTitle = video.title || (cached && cached.t) || id;
-  const streams = streamsFromVariants(variants, pageTitle, id, origin);
-
-  // Save the quality list and the embed URL to the GitHub cache for the next
-  // click. The embed URL lets playback skip the bestbondagevideos page fetch.
-  const entryToSave = {
-    t: pageTitle,
-    x: now + STREAM_CACHE_TTL_S,
-    v: variants.map((variant) => [variant.height, variant.codec]),
-  };
-  if (video.embedUrl) entryToSave.e = video.embedUrl;
-  if (entry.p) entryToSave.p = entry.p;
-  const task = saveStreamCache(env, id, entryToSave);
-  if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(task);
-  else await task;
+  // Direct HLS/MP4 entries for voe titles: Nuvio's own player fetches the
+  // media, so seeks need no Worker round trip. The proxy entries (which go
+  // through /play) stay in the list as a fallback.
+  const direct = embedUrl && isVoeUrl(embedUrl)
+    ? await getDirectSources(env, id, embedUrl, pageTitle || id, ctx)
+    : null;
+  const title = pageTitle || id;
+  const streams = [];
+  if (direct) streams.push(...directStreams(direct, title));
+  streams.push(...streamsFromVariants(variants, title, id, origin));
   return json({ streams }, 200, 0);
+}
+
+// Direct stream list for a voe title: the player gets the signed HLS and MP4
+// addresses and fetches them itself. Cached in isolate memory for a short time.
+async function getDirectSources(env, id, embedUrl, pageTitle, ctx) {
+  const now = Date.now();
+  const hit = directCache.get(id);
+  if (hit && hit.expires > now) return hit;
+  const colo = await getColoDirect(id);
+  if (colo) {
+    rememberDirect(id, colo);
+    return colo;
+  }
+  let resolved = null;
+  try {
+    resolved = await resolveDirect(embedUrl, pageTitle);
+  } catch {
+    resolved = null;
+  }
+  if (!resolved || !resolved.sources.length) return null;
+  const value = { ...resolved, expires: now + DIRECT_CACHE_MS };
+  rememberDirect(id, value);
+  saveColoDirect(ctx, id, value);
+  return value;
+}
+
+// Load the voe page and read the direct media addresses from its payload.
+async function resolveDirect(embedUrl, pageTitle) {
+  const voe = await fetchVoePage(embedUrl);
+  if (!voe) return null;
+  let config = null;
+  try {
+    config = extractVoePayload(voe.html);
+  } catch {
+    config = null;
+  }
+  if (!config) return null;
+
+  let referer = `${SITE}/`;
+  try {
+    referer = new URL(voe.url).origin + "/";
+  } catch {
+    // keep the site referer
+  }
+
+  const hls = typeof config.source === "string" ? config.source : "";
+  const direct = typeof config.direct_access_url === "string" ? config.direct_access_url : "";
+  const sources = [];
+  const seenUrls = new Set();
+  const add = (source) => {
+    if (!source.url || seenUrls.has(source.url)) return;
+    seenUrls.add(source.url);
+    sources.push(source);
+  };
+
+  if (/^https?:\/\//i.test(hls) && /\.m3u8/i.test(hls)) {
+    add({ url: hls, type: "hls", quality: "auto", label: "Auto · HLS" });
+  }
+  const directHeight = await heightFromMaster(hls, referer);
+  if (/^https?:\/\//i.test(direct)) {
+    add({
+      url: direct,
+      type: "mp4",
+      quality: qualityKey(directHeight),
+      label: `${qualityLabel(directHeight)} · MP4`,
+    });
+  }
+  if (Array.isArray(config.fallback)) {
+    for (const row of config.fallback) {
+      if (!row || typeof row !== "object") continue;
+      const file = row.file || row.url || row.src;
+      if (typeof file !== "string" || !/^https?:\/\//i.test(file)) continue;
+      if (row.type && !/mp4/i.test(String(row.type))) continue;
+      const label = parseInt(String(row.label || "").replace(/\D+/g, ""), 10);
+      const height = Number.isFinite(label) && label > 0 ? label : 0;
+      add({
+        url: file,
+        type: "mp4",
+        quality: qualityKey(height),
+        label: `${qualityLabel(height)} · MP4`,
+      });
+    }
+  }
+  if (!sources.length) return null;
+  const title = (typeof config.title === "string" && config.title.trim()) || pageTitle || "";
+  return { title, referer, sources };
+}
+
+// Stream entries for the direct addresses. Nuvio's player sends the headers
+// (User-Agent, Referer) with every playlist, segment and Range request.
+function directStreams(direct, title) {
+  const headers = { ...PAGE_HEADERS, Referer: direct.referer || `${SITE}/` };
+  return direct.sources.map((source) => ({
+    name: SITE_NAME,
+    title: `${source.label} · direct`,
+    url: source.url,
+    quality: source.quality,
+    type: source.type,
+    headers,
+    behaviorHints: {
+      bingeGroup: `bestbondage-direct-${source.type}-${source.quality}`,
+      proxyHeaders: { request: headers },
+    },
+  }));
 }
 
 // Height 0 = no height label ("Auto").
@@ -1521,6 +1644,47 @@ function dropColoMedia(ctx, id, height) {
   if (!ctx || typeof ctx.waitUntil !== "function") return;
   if (typeof caches === "undefined" || !caches.default) return;
   ctx.waitUntil(caches.default.delete(coloMediaKey(id, height)).catch(() => {}));
+}
+
+// Direct stream list cache shared by all isolates of one Cloudflare location.
+function coloDirectKey(id) {
+  return new Request(`https://bb-direct-cache.internal/${encodeURIComponent(id)}`);
+}
+
+async function getColoDirect(id) {
+  try {
+    if (typeof caches === "undefined" || !caches.default) return null;
+    const hit = await caches.default.match(coloDirectKey(id));
+    if (!hit) return null;
+    const data = await hit.json();
+    const expires = Number(data && data.expires);
+    if (!(expires > Date.now())) return null;
+    if (!data || !Array.isArray(data.sources) || !data.sources.length) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function rememberDirect(id, value) {
+  if (directCache.size >= DIRECT_CACHE_MAX) directCache.delete(directCache.keys().next().value);
+  directCache.set(id, value);
+}
+
+function saveColoDirect(ctx, id, value) {
+  if (!ctx || typeof ctx.waitUntil !== "function") return;
+  if (typeof caches === "undefined" || !caches.default) return;
+  const copy = {
+    title: value.title || "",
+    referer: value.referer || `${SITE}/`,
+    sources: value.sources,
+    expires: Math.min(value.expires, Date.now() + DIRECT_CACHE_MS),
+  };
+  const ttl = Math.max(60, Math.floor((copy.expires - Date.now()) / 1000));
+  const stored = new Response(JSON.stringify(copy), {
+    headers: { "content-type": "application/json", "cache-control": `max-age=${ttl}` },
+  });
+  ctx.waitUntil(caches.default.put(coloDirectKey(id), stored).catch(() => {}));
 }
 
 function playRedirect(request, nextHop) {

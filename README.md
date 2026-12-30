@@ -60,7 +60,8 @@ data/streams/bv/<bucket>.json   {items: {"bv-video-<n>": {t, x, v}}}  (stream ca
   to serve a tag catalog).
 - `/meta/movie/<id>.json` returns title, poster, tags and the site link.
 - `/stream/movie/<id>.json` resolves the stream for one video (voe or
-  adblocktape.wiki) and saves the quality list to `data/streams/bv/`.
+  adblocktape.wiki) and saves the quality list to `data/streams/bv/`. For voe
+  titles it also returns direct HLS and MP4 entries for Nuvio's own player.
 - `/play/<id>/<height>p.mp4` (or `auto.mp4`) streams the video bytes.
 
 ### Streams: voe.sx
@@ -77,8 +78,17 @@ decodes it (no JS execution):
 5. reverse the string
 6. base64 decode to JSON
 
-The JSON has `direct_access_url` (MP4), `source` (HLS master, used only to
-read the height) and `fallback` (extra MP4 files when present).
+The JSON has `direct_access_url` (MP4), `source` (HLS master) and `fallback`
+(extra MP4 files when present).
+
+Direct entries: for a voe title, `/stream` returns the HLS master address and
+the MP4 address (plus `fallback` MP4 files) at the top of the stream list, so
+Nuvio's player fetches the media from the user's own IP and seeks natively.
+The list is cached for 20 minutes in Worker memory and in the colo Cache API.
+Each direct entry carries the `User-Agent` and `Referer` headers (also in
+`behaviorHints.proxyHeaders`). The Worker proxy entries through `/play` stay
+below them as a fallback: the direct address carries the ASN of the Worker's
+outbound IP, and voe's CDN can refuse a fetch from a different network.
 
 The file address is tied to the IP address that loaded the page. voe also
 writes the ASN of that IP into the link, and the CDN checks it. voe's database
@@ -130,7 +140,11 @@ The relay accepts only adblocktape/Streamtape hosts and needs the
 
 ### Seeking
 
-The media address that worked for a request is kept for 10 minutes: in Worker
+Direct entries: the player fetches the HLS playlist, segments or MP4 ranges
+itself, so a seek is a normal player Range request to the CDN with no Worker
+round trip (sub-second when the network is accepted).
+
+Proxy entries (`/play`): the media address that worked for a request is kept for 10 minutes: in Worker
 memory, then in the colo Cache API (shared by all isolates of one Cloudflare
 location). The next Range request (a seek) tries that address first, so it
 needs only one media fetch on a new connection: no video page load, no voe
