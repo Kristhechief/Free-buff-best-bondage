@@ -239,6 +239,9 @@ export default {
       if (segments[0] === "dbgtr") {
         return handleDbgTranslate(segments[1] || "");
       }
+      if (segments[0] === "dbgres" && segments[1]) {
+        return handleDbgResolve(env, segments[1]);
+      }
       if (segments[0] === "play" && segments[1]) {
         return handlePlay(env, stripJson(segments[1]), segments[2] || "", request, ctx);
       }
@@ -2155,4 +2158,25 @@ async function handleDbgTranslate(code) {
     break;
   }
   return json(out);
+}
+
+async function handleDbgResolve(env, id) {
+  const saved = await getStreamCache(env, id);
+  const embedUrl = saved && saved.e ? saved.e : "";
+  if (!embedUrl) return json({ error: "no embed" });
+  const directPage = await fetchVoePage(embedUrl);
+  let directAsn = null;
+  let usable = null;
+  try {
+    const c = extractVoePayload(directPage.html);
+    const m = ((c.source || "") + "&" + (c.direct_access_url || "") + "&" + JSON.stringify(c.fallback || [])).match(/asn=\d+/g);
+    directAsn = m;
+    usable = directLinksUsable(c);
+  } catch (e) { directAsn = String(e); }
+  const resolved = await resolveDirect(embedUrl, "");
+  return json({
+    directAsn,
+    usable,
+    sources: resolved ? resolved.sources.map(s => ({ type: s.type, asn: (s.url.match(/[?&]asn=[^&]*/) || [""])[0], host: new URL(s.url).hostname.slice(0, 40) })) : null,
+  });
 }
