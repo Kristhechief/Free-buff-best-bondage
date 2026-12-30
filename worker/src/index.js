@@ -1220,6 +1220,7 @@ async function heightFromMaster(masterUrl, referer) {
 // saved embed URL). opts.wantHeight skips the HLS master playlist fetch.
 async function resolveVideo(id, entry, opts = {}) {
   const wantHeight = Number.isFinite(opts.wantHeight) ? opts.wantHeight : null;
+  const preferTranslate = opts.preferTranslate !== false;
   let embedUrl = typeof opts.embedUrl === "string" ? opts.embedUrl : "";
   let pageTitle = "";
   if (!embedUrl) {
@@ -1257,7 +1258,18 @@ async function resolveVideo(id, entry, opts = {}) {
     };
   }
 
-  const voe = await fetchVoePage(embedUrl);
+  // Google Translate is the main way to load the voe page: Google's addresses
+  // pass voe's firewall and give links with a real ASN. A direct Cloudflare
+  // fetch is the fallback.
+  let voe = null;
+  if (preferTranslate) {
+    try {
+      voe = await followVoeViaTranslate(embedUrl);
+    } catch {
+      voe = null;
+    }
+  }
+  if (!voe) voe = await fetchVoePage(embedUrl);
   if (!voe) return null;
   const config = extractVoePayload(voe.html);
   if (!config) return null;
@@ -1446,8 +1458,8 @@ function linkAsnOk(url) {
 // Resolve the video with several fresh resolves in parallel and return the
 // first video whose link for `height` is usable. Parallel Range requests of
 // the same video share the same race.
-function resolveForPlay(env, id, pageUrl, embedUrl, height) {
-  const key = `${id}:${height}:${embedUrl ? "e" : "p"}`;
+function resolveForPlay(env, id, pageUrl, embedUrl, height, preferTranslate = true) {
+  const key = `${id}:${height}:${embedUrl ? "e" : "p"}:${preferTranslate ? "t" : "d"}`;
   const active = resolveLocks.get(key);
   if (active) return active;
   const usable = (video) => !!(
@@ -1463,7 +1475,7 @@ function resolveForPlay(env, id, pageUrl, embedUrl, height) {
       else if (left <= 0) resolve(fallback);
     };
     for (let i = 0; i < RESOLVE_RACES; i++) {
-      loadVideo(env, id, pageUrl, true, { embedUrl, wantHeight: height }).then(done, () => done(null));
+      loadVideo(env, id, pageUrl, true, { embedUrl, wantHeight: height, preferTranslate }).then(done, () => done(null));
     }
   }).finally(() => {
     if (resolveLocks.get(key) === task) resolveLocks.delete(key);
@@ -1907,10 +1919,14 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
     pageUrl = entry.p;
   }
 
+  // First try the Google Translate resolved link. If the media fetch is
+  // refused, later attempts resolve the voe page directly from Cloudflare, so
+  // the file link belongs to the Cloudflare network that also fetches it.
+  let preferTranslate = true;
   for (let attempt = 0; attempt < PLAY_ROUNDS; attempt++) {
     // Resolve fresh: a saved file link belongs to the outbound connection of
     // the request that loaded the page.
-    const video = await resolveForPlay(env, id, pageUrl, savedEmbed, height);
+    const video = await resolveForPlay(env, id, pageUrl, savedEmbed, height, preferTranslate);
     if (!video) {
       lastError = "stream unavailable";
       continue;
@@ -1967,6 +1983,7 @@ async function handlePlay(env, id, qualityPart, request, ctx) {
       rememberMedia(mediaKey, resolvedMedia);
       saveColoMedia(ctx, id, height, resolvedMedia);
       opened = await openMediaTries(resolvedMedia, range);
+      if (!opened) preferTranslate = false;
     }
     if (opened) {
       const used = {
