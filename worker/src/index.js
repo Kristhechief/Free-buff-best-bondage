@@ -609,7 +609,7 @@ function streamsFromVariants(variants, title, id, origin) {
   const fileName = safeFileName(title);
   return variants.map((variant) => ({
     name: SITE_NAME,
-    title: `${qualityLabel(variant.height)} · ${variant.codec}`,
+    title: `${qualityLabel(variant.height)} · ${variant.codec} · via Worker`,
     url: `${origin}/play/${id}/${qualityKey(variant.height)}.mp4`,
     behaviorHints: {
       bingeGroup: `bestbondage-${variant.codec}-${qualityKey(variant.height)}`,
