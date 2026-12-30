@@ -239,12 +239,6 @@ export default {
       if (segments[0] === "stream" && segments[1] === "movie" && segments[2]) {
         return handleStream(env, stripJson(segments[2]), url.origin, ctx);
       }
-      if (segments[0] === "dbgtr") {
-        return handleDbgTranslate(segments[1] || "");
-      }
-      if (segments[0] === "dbgres" && segments[1]) {
-        return handleDbgResolve(env, segments[1]);
-      }
       if (segments[0] === "play" && segments[1]) {
         return handlePlay(env, stripJson(segments[1]), segments[2] || "", request, ctx);
       }
@@ -2171,68 +2165,5 @@ function text(body, status = 200) {
   return new Response(body, {
     status,
     headers: { ...corsHeaders(), "content-type": "text/plain; charset=utf-8" },
-  });
-}
-
-async function handleDbgTranslate(code) {
-  const embed = `https://voe.sx/e/${String(code).replace(/[^A-Za-z0-9_-]/g, "")}`;
-  const out = { embed, hops: [] };
-  let current = embed;
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const t = toTranslateUrl(current);
-    if (!t) return json({ ...out, error: "no translate url" });
-    let r;
-    try {
-      r = await fetch(t, { headers: PAGE_HEADERS, redirect: "follow" });
-    } catch (e) {
-      return json({ ...out, error: "fetch: " + String(e && e.message) });
-    }
-    const html = await r.text();
-    let realUrl = current;
-    const base = html.match(/<base\s+href=["']([^"']+)["']/i);
-    if (base) { try { realUrl = new URL(decodeEntities(base[1]), current).href; } catch {} }
-    const redirect = html.match(/window\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/);
-    const hop = { attempt, status: r.status, len: html.length, realUrl, hasBase: !!base, redirect: redirect ? redirect[1].slice(0, 100) : "", payload: null, head: html.slice(0, 160) };
-    try { const c = extractVoePayload(html); if (c) { hop.payload = { asn: ((c.source || "") + "&" + (c.direct_access_url || "")).match(/asn=\d+/g), title: c.title }; } } catch {}
-    out.hops.push(hop);
-    if (redirect && redirect[1] && !redirect[1].includes("toString()")) {
-      try { const next = new URL(redirect[1].replace(/&amp;/g, "&"), realUrl).href; if (next !== current) { current = next; continue; } } catch {}
-    }
-    break;
-  }
-  return json(out);
-}
-
-async function handleDbgResolve(env, id) {
-  const saved = await getStreamCache(env, id);
-  const embedUrl = saved && saved.e ? saved.e : "";
-  if (!embedUrl) return json({ error: "no embed" });
-  const directPage = await fetchVoePage(embedUrl);
-  let directAsn = null;
-  let usable = null;
-  try {
-    const c = extractVoePayload(directPage.html);
-    const m = ((c.source || "") + "&" + (c.direct_access_url || "") + "&" + JSON.stringify(c.fallback || [])).match(/asn=\d+/g);
-    directAsn = m;
-    usable = directLinksUsable(c);
-  } catch (e) { directAsn = String(e); }
-  let trInfo = null;
-  try {
-    const t = toTranslateUrl(embedUrl);
-    const r = await fetch(t, { headers: PAGE_HEADERS, redirect: "follow" });
-    const html = await r.text();
-    trInfo = { status: r.status, len: html.length, head: html.slice(0, 80) };
-  } catch (e) { trInfo = { error: String(e && e.message) }; }
-  const via = await followVoeViaTranslate(embedUrl);
-  let viaConfig = null;
-  try { viaConfig = via ? extractVoePayload(via.html) : null; } catch (e) { viaConfig = "err:" + String(e && e.message); }
-  const resolved = await resolveDirect(embedUrl, "");
-  return json({
-    directAsn,
-    usable,
-    trInfo,
-    via: via ? { len: via.html.length, url: via.url } : null,
-    viaConfig: viaConfig ? { asn: ((viaConfig.source || "") + "&" + (viaConfig.direct_access_url || "")).match(/asn=\d+/g), err: viaConfig.err || undefined } : viaConfig,
-    sources: resolved ? resolved.sources.map(s => ({ type: s.type, asn: (s.url.match(/[?&]asn=[^&]*/) || [""])[0], host: new URL(s.url).hostname.slice(0, 40) })) : null,
   });
 }

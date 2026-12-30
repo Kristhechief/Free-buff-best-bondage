@@ -95,10 +95,13 @@ voe fetch fails, or its links carry ASN 1 (unknown, refused by voe's CDN), the
 Worker fetches the voe page through Google Translate (`<voe-host>.translate.goog`,
 following the same JS redirects and reading the real address from `<base
 href>`). Google fetches the page from its own IPs, so the links carry Google's
-ASN (`asn=15169`) instead of ASN 1. The Media CDN host name is longer than 63
-characters with the translate host transform, so Google Translate cannot fetch
-the media itself; the media fetch is still done by the player (direct entries)
-or by the Worker (proxy entries).
+ASN (`asn=15169`) instead of ASN 1. Google answers 429 (rate limit) to many
+Cloudflare requests, so the Worker tries up to 3 times. When all tries fail,
+the ASN 1 links are kept but cached for only 2 minutes, so the next click can
+try again; good links stay cached for 20 minutes. The Media CDN host name is
+longer than 63 characters with the translate host transform, so Google
+Translate cannot fetch the media itself; the media fetch is still done by the
+player (direct entries) or by the Worker (proxy entries).
 
 The file address is tied to the IP address that loaded the page. voe also
 writes the ASN of that IP into the link, and the CDN checks it. voe's database
