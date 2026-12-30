@@ -64,6 +64,9 @@ const MEDIA_CACHE_MAX = 40;
 // address is tied to the ASN of the Worker's outbound IP, so the proxy entries
 // stay in the stream list as a fallback.
 const DIRECT_CACHE_MS = 20 * 60 * 1000;
+// Shorter cache when the only links found carry ASN 1 (unknown): the next
+// click can try again for a better link.
+const DIRECT_BAD_CACHE_MS = 2 * 60 * 1000;
 const DIRECT_CACHE_MAX = 40;
 // First hops that try the saved media address before a fresh resolve replaces
 // it. The address may be stale, or the outbound connection may be refused.
@@ -513,7 +516,14 @@ async function getDirectSources(env, id, embedUrl, pageTitle, ctx) {
     resolved = null;
   }
   if (!resolved || !resolved.sources.length) return null;
-  const value = { ...resolved, expires: now + DIRECT_CACHE_MS };
+  const badAsn = resolved.sources.some((source) => {
+    try {
+      return new URL(source.url).searchParams.get("asn") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const value = { ...resolved, expires: now + (badAsn ? DIRECT_BAD_CACHE_MS : DIRECT_CACHE_MS) };
   rememberDirect(id, value);
   saveColoDirect(ctx, id, value);
   return value;
@@ -537,6 +547,26 @@ function directLinksUsable(config) {
   return !seen;
 }
 
+// True when a voe payload has a media link with a real ASN (not ASN 1).
+function payloadHasRealAsn(config) {
+  const urls = [config.direct_access_url, config.source];
+  if (Array.isArray(config.fallback)) {
+    for (const row of config.fallback) {
+      if (row && typeof row === "object") urls.push(row.file || row.url || row.src);
+    }
+  }
+  for (const url of urls) {
+    if (typeof url !== "string" || !/^https?:\/\//i.test(url)) continue;
+    try {
+      const asn = new URL(url).searchParams.get("asn");
+      if (!asn || asn !== "1") return true;
+    } catch {
+      // ignore bad URLs
+    }
+  }
+  return false;
+}
+
 // Load the voe page and read the direct media addresses from its payload.
 async function resolveDirect(embedUrl, pageTitle) {
   let payload = null;
@@ -557,13 +587,22 @@ async function resolveDirect(embedUrl, pageTitle) {
   let pageUrl = payload ? payload.url : "";
 
   // Direct resolve failed, or its links carry ASN 1: fetch the page through
-  // Google Translate and use the links it gives (Google's ASN).
+  // Google Translate and use the links it gives (Google's ASN). Google answers
+  // 429 (rate limit) to many Cloudflare requests, so try a few times.
   if (!config || !directLinksUsable(config)) {
-    const viaTranslate = await followVoeViaTranslate(embedUrl);
-    const altConfig = readConfig(viaTranslate);
-    if (altConfig) {
-      config = altConfig;
-      pageUrl = viaTranslate.url;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const viaTranslate = await followVoeViaTranslate(embedUrl);
+      const altConfig = readConfig(viaTranslate);
+      if (!altConfig) continue;
+      if (payloadHasRealAsn(altConfig)) {
+        config = altConfig;
+        pageUrl = viaTranslate.url;
+        break;
+      }
+      if (!config) {
+        config = altConfig;
+        pageUrl = viaTranslate.url;
+      }
     }
   }
   if (!config) return null;
@@ -953,7 +992,11 @@ async function followVoeViaTranslate(startUrl) {
     if (!translateUrl) return null;
     let response;
     try {
-      response = await fetch(translateUrl, { headers: PAGE_HEADERS, redirect: "follow" });
+      response = await fetch(translateUrl, {
+        headers: PAGE_HEADERS,
+        redirect: "follow",
+        signal: AbortSignal.timeout(6000),
+      });
     } catch {
       return null;
     }
@@ -1753,7 +1796,7 @@ function dropColoMedia(ctx, id, height) {
 
 // Direct stream list cache shared by all isolates of one Cloudflare location.
 function coloDirectKey(id) {
-  return new Request(`https://bb-direct-cache.internal/v2/${encodeURIComponent(id)}`);
+  return new Request(`https://bb-direct-cache.internal/v3/${encodeURIComponent(id)}`);
 }
 
 async function getColoDirect(id) {
