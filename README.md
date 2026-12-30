@@ -60,8 +60,8 @@ data/streams/bv/<bucket>.json   {items: {"bv-video-<n>": {t, x, v}}}  (stream ca
   to serve a tag catalog).
 - `/meta/movie/<id>.json` returns title, poster, tags and the site link.
 - `/stream/movie/<id>.json` resolves the stream for one video (voe or
-  adblocktape.wiki) and saves the quality list to `data/streams/bv/`. For voe
-  titles it also returns direct HLS and MP4 entries for Nuvio's own player.
+  adblocktape.wiki) and saves the quality list to `data/streams/bv/`. All
+  entries point at `/play` on this Worker.
 - `/play/<id>/<height>p.mp4` (or `auto.mp4`) streams the video bytes.
 
 ### Streams: voe.sx
@@ -81,37 +81,22 @@ decodes it (no JS execution):
 The JSON has `direct_access_url` (MP4), `source` (HLS master) and `fallback`
 (extra MP4 files when present).
 
-Direct entries: for a voe title, `/stream` returns the HLS master address and
-the MP4 address (plus `fallback` MP4 files) at the top of the stream list, so
-Nuvio's player fetches the media from the user's own IP and seeks natively.
-The list is cached for 20 minutes in Worker memory and in the colo Cache API.
-Each direct entry carries the `User-Agent` and `Referer` headers (also in
-`behaviorHints.proxyHeaders`). The Worker proxy entries through `/play` stay
-below them as a fallback: the direct address carries the ASN of the resolver
-IP, and voe's CDN can refuse a fetch from a different network.
-
-Google Translate workaround: for the direct entries (only), when the direct
-voe fetch fails, or its links carry ASN 1 (unknown, refused by voe's CDN), the
-Worker fetches the voe page through Google Translate (`<voe-host>.translate.goog`,
-following the same JS redirects and reading the real address from `<base
-href>`). Google fetches the page from its own IPs, so the links carry Google's
-ASN (`asn=15169`) instead of ASN 1. Google answers 429 (rate limit) to many
-Cloudflare requests, so the Worker tries up to 3 times. When all tries fail,
-the ASN 1 links are kept but cached for only 2 minutes, so the next click can
-try again; good links stay cached for 20 minutes. The Media CDN host name is
-longer than 63 characters with the translate host transform, so Google
-Translate cannot fetch the media itself; the media fetch is still done by the
-player (direct entries) or by the Worker (proxy entries).
+There are no direct media entries in `/stream`. voe's CDN ties a media link
+to the network of the IP that loaded the page, so a link resolved by the Worker
+does not play on the viewer's device (the player shows "couldn't open this
+video"). Every entry goes through `/play`, which resolves the page and fetches
+the bytes from the Worker.
 
 The file address is tied to the IP address that loaded the page. voe also
 writes the ASN of that IP into the link, and the CDN checks it. voe's database
 lists some Cloudflare outbound IPs as ASN 1 (unknown), and the CDN then refuses
-the file (403, or headers with no bytes). All fetches of one Worker request
-leave through the same outbound IP (checked: parallel fetches get the same
-answer), so more tries inside one request do not help. The Worker resolves the
-page itself, checks the link's ASN and waits for the first byte. When the
-outbound IP is not usable, `/play` redirects (307) to a new request (up to 12
-times) so the player gets a new outbound IP, then returns 502.
+the file (403, or headers with no bytes). The Worker resolves the page itself and
+waits for the first byte. Links with `asn=13335` and links with `asn=1` are
+both tried: when the media request leaves through the same Cloudflare address
+range as the page request, the CDN answers 200/206 even for `asn=1`. A fresh
+resolve and media fetch is retried up to 5 times inside one `/play` request.
+When every round fails, `/play` redirects (307) to a new request (up to 12
+times) so the player gets new outbound connections, then returns 502.
 
 ### Streams: adblocktape.wiki (Streamtape)
 
@@ -153,16 +138,12 @@ The relay accepts only adblocktape/Streamtape hosts and needs the
 
 ### Seeking
 
-Direct entries: the player fetches the HLS playlist, segments or MP4 ranges
-itself, so a seek is a normal player Range request to the CDN with no Worker
-round trip (sub-second when the network is accepted).
-
 Proxy entries (`/play`): the media address that worked for a request is kept for 10 minutes: in Worker
 memory, then in the colo Cache API (shared by all isolates of one Cloudflare
 location). The next Range request (a seek) tries that address first, so it
 needs only one media fetch on a new connection: no video page load, no voe
 page load and no resolve. A fresh resolve runs only when there is no saved
-address, or after 8 hops with it failed (a stale link, for example). Each
+address, or after 3 hops with it failed (a stale link, for example). Each
 media fetch must send its first byte within 1.3 seconds; a fetch that only
 sends headers is cancelled and the request redirects at once. A refused link
 answers 403 in about 0.2 seconds, so one bad hop is cheap.
