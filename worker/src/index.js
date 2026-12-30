@@ -242,6 +242,9 @@ export default {
       if (segments[0] === "play" && segments[1]) {
         return handlePlay(env, stripJson(segments[1]), segments[2] || "", request, ctx);
       }
+      if (segments[0] === "dbgv" && segments[1]) {
+        return handleDbgV(env, stripJson(segments[1]));
+      }
       return json({ error: "not found" }, 404);
     } catch (error) {
       return json({ error: "internal error", detail: String((error && error.message) || error) }, 500);
@@ -1827,6 +1830,89 @@ function saveColoDirect(ctx, id, value) {
     headers: { "content-type": "application/json", "cache-control": `max-age=${ttl}` },
   });
   ctx.waitUntil(caches.default.put(coloDirectKey(id), stored).catch(() => {}));
+}
+
+// Temporary debug: resolve the voe page from Cloudflare and try the media.
+async function handleDbgV(env, id) {
+  const out = {};
+  const entry = await getIndexEntry(env, id);
+  if (!entry) return json({ err: "no entry" });
+  const saved = await getStreamCache(env, id);
+  let embed = (saved && saved.e) || "";
+  if (!embed) {
+    const video = await loadVideo(env, id, entry.p);
+    embed = (video && video.embedUrl) || "";
+  }
+  out.embed = embed;
+  const pick = (u) => {
+    try {
+      const s = new URL(u).searchParams;
+      return { i: s.get("i"), asn: s.get("asn"), sp: s.get("sp") };
+    } catch {
+      return null;
+    }
+  };
+  const test = async (label, url, referer) => {
+    if (!url) return { label, err: "no url" };
+    try {
+      const r = await fetch(url, {
+        headers: { "User-Agent": PAGE_UA, Accept: "*/*", Referer: referer, Range: "bytes=0-1023" },
+        redirect: "follow",
+      });
+      const b = await r.arrayBuffer();
+      return {
+        label,
+        status: r.status,
+        ct: r.headers.get("content-type"),
+        cr: r.headers.get("content-range"),
+        len: b.byteLength,
+        head: new TextDecoder().decode(b.slice(0, 12)),
+      };
+    } catch (e) {
+      return { label, err: String(e && e.message) };
+    }
+  };
+  const voe = await fetchVoePage(embed);
+  if (!voe) {
+    out.voe = "fail";
+    return json(out);
+  }
+  out.pageUrl = voe.url;
+  const cfg = extractVoePayload(voe.html);
+  if (!cfg) {
+    out.cfg = "fail";
+    return json(out);
+  }
+  let referer = `${SITE}/`;
+  try {
+    referer = new URL(voe.url).origin + "/";
+  } catch {}
+  out.directP = pick(cfg.direct_access_url || "");
+  out.sourceP = pick(cfg.source || "");
+  out.fbP = (cfg.fallback || []).map((f) => pick((f && (f.file || f.url)) || ""));
+  out.directTest = await test("direct", cfg.direct_access_url || "", referer);
+  out.sourceTest = await test("source", cfg.source || "", referer);
+  if (cfg.fallback && cfg.fallback[0]) {
+    out.fbTest = await test("fb", cfg.fallback[0].file || cfg.fallback[0].url || "", referer);
+  }
+  try {
+    const via = await followVoeViaTranslate(embed);
+    if (via) {
+      const c2 = extractVoePayload(via.html);
+      if (c2) {
+        let r2 = `${SITE}/`;
+        try {
+          r2 = new URL(via.url).origin + "/";
+        } catch {}
+        out.trSourceP = pick(c2.source || "");
+        out.trSourceTest = await test("trsource", c2.source || "", r2);
+        out.trDirectTest = await test("trdirect", c2.direct_access_url || "", r2);
+      }
+    }
+  } catch (e) {
+    out.trErr = String((e && e.message) || e);
+  }
+  return json(out, 200, 0);
 }
 
 function playRedirect(request, nextHop) {
