@@ -87,8 +87,18 @@ Nuvio's player fetches the media from the user's own IP and seeks natively.
 The list is cached for 20 minutes in Worker memory and in the colo Cache API.
 Each direct entry carries the `User-Agent` and `Referer` headers (also in
 `behaviorHints.proxyHeaders`). The Worker proxy entries through `/play` stay
-below them as a fallback: the direct address carries the ASN of the Worker's
-outbound IP, and voe's CDN can refuse a fetch from a different network.
+below them as a fallback: the direct address carries the ASN of the resolver
+IP, and voe's CDN can refuse a fetch from a different network.
+
+Google Translate workaround: for the direct entries (only), when the direct
+voe fetch fails, or its links carry ASN 1 (unknown, refused by voe's CDN), the
+Worker fetches the voe page through Google Translate (`<voe-host>.translate.goog`,
+following the same JS redirects and reading the real address from `<base
+href>`). Google fetches the page from its own IPs, so the links carry Google's
+ASN (`asn=15169`) instead of ASN 1. The Media CDN host name is longer than 63
+characters with the translate host transform, so Google Translate cannot fetch
+the media itself; the media fetch is still done by the player (direct entries)
+or by the Worker (proxy entries).
 
 The file address is tied to the IP address that loaded the page. voe also
 writes the ASN of that IP into the link, and the CDN checks it. voe's database

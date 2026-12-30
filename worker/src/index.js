@@ -513,21 +513,58 @@ async function getDirectSources(env, id, embedUrl, pageTitle, ctx) {
   return value;
 }
 
+// True when a voe payload has at least one media link that is not tied to
+// ASN 1 (unknown): those links are refused by voe's CDN.
+function directLinksUsable(config) {
+  const urls = [config.direct_access_url, config.source];
+  if (Array.isArray(config.fallback)) {
+    for (const row of config.fallback) {
+      if (row && typeof row === "object") urls.push(row.file || row.url || row.src);
+    }
+  }
+  let seen = false;
+  for (const url of urls) {
+    if (typeof url !== "string" || !/^https?:\/\//i.test(url)) continue;
+    seen = true;
+    if (linkAsnOk(url)) return true;
+  }
+  return !seen;
+}
+
 // Load the voe page and read the direct media addresses from its payload.
 async function resolveDirect(embedUrl, pageTitle) {
-  const voe = await fetchVoePage(embedUrl);
-  if (!voe) return null;
-  let config = null;
+  let payload = null;
   try {
-    config = extractVoePayload(voe.html);
+    payload = await fetchVoePage(embedUrl);
   } catch {
-    config = null;
+    payload = null;
+  }
+  const readConfig = (page) => {
+    if (!page) return null;
+    try {
+      return extractVoePayload(page.html);
+    } catch {
+      return null;
+    }
+  };
+  let config = readConfig(payload);
+  let pageUrl = payload ? payload.url : "";
+
+  // Direct resolve failed, or its links carry ASN 1: fetch the page through
+  // Google Translate and use the links it gives (Google's ASN).
+  if (!config || !directLinksUsable(config)) {
+    const viaTranslate = await followVoeViaTranslate(embedUrl);
+    const altConfig = readConfig(viaTranslate);
+    if (altConfig) {
+      config = altConfig;
+      pageUrl = viaTranslate.url;
+    }
   }
   if (!config) return null;
 
   let referer = `${SITE}/`;
   try {
-    referer = new URL(voe.url).origin + "/";
+    referer = new URL(pageUrl).origin + "/";
   } catch {
     // keep the site referer
   }
@@ -878,6 +915,68 @@ async function fetchVoePage(embedUrl) {
     return null;
   }
   return followVoe(parsed.href, `${SITE}/`);
+}
+
+// Google Translate fetches a page from Google's own IP addresses. voe's
+// DDoS-Guard firewall and its ASN lookup treat those addresses differently
+// from Cloudflare's, so the voe page is also fetched through it: as a fallback
+// when the direct fetch fails, and to get links with a different ASN when the
+// direct links carry ASN 1 (unknown), which voe's CDN refuses.
+function toTranslateUrl(value) {
+  let url;
+  try {
+    url = new URL(value);
+  } catch {
+    return "";
+  }
+  const host = url.hostname.replace(/-/g, "--").replace(/\./g, "-");
+  // translate.goog needs the whole host in one DNS label (63 characters max).
+  if (!host || host.length > 63) return "";
+  url.searchParams.set("_x_tr_sl", "auto");
+  url.searchParams.set("_x_tr_tl", "en");
+  url.searchParams.set("_x_tr_hl", "en");
+  return `https://${host}.translate.goog${url.pathname}${url.search}`;
+}
+
+// Follow the voe redirect pages through translate.goog until the player page
+// is reached. The page gives the real address in <base href>.
+async function followVoeViaTranslate(startUrl) {
+  let current = startUrl;
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const translateUrl = toTranslateUrl(current);
+    if (!translateUrl) return null;
+    let response;
+    try {
+      response = await fetch(translateUrl, { headers: PAGE_HEADERS, redirect: "follow" });
+    } catch {
+      return null;
+    }
+    if (!response.ok) return null;
+    const html = await response.text();
+    let realUrl = current;
+    const base = html.match(/<base\s+href=["']([^"']+)["']/i);
+    if (base) {
+      try {
+        realUrl = new URL(decodeEntities(base[1]), current).href;
+      } catch {
+        // keep the URL we asked for
+      }
+    }
+    const redirect = html.match(/window\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/);
+    if (redirect && redirect[1] && !redirect[1].includes("toString()")) {
+      try {
+        const next = new URL(redirect[1].replace(/&amp;/g, "&"), realUrl).href;
+        if (next !== current) {
+          current = next;
+          continue;
+        }
+      } catch {
+        // use this page
+      }
+    }
+    return { html, url: realUrl };
+  }
+  return null;
 }
 
 // adblocktape.wiki answers 404 when the embed path ends with a slash.
@@ -1648,7 +1747,7 @@ function dropColoMedia(ctx, id, height) {
 
 // Direct stream list cache shared by all isolates of one Cloudflare location.
 function coloDirectKey(id) {
-  return new Request(`https://bb-direct-cache.internal/${encodeURIComponent(id)}`);
+  return new Request(`https://bb-direct-cache.internal/v2/${encodeURIComponent(id)}`);
 }
 
 async function getColoDirect(id) {
